@@ -209,6 +209,12 @@ func (w *ChunkWorkerService) Execute(ctx context.Context, p ChunkWorkParams) err
 			return err
 		}
 
+		// Fail fast on YouTube signed-URL 403/410 so DownloadEngineService can immediately refresh via yt-dlp
+		if isYouTubeAuthExpiredErr(p.URL, err) {
+			chunk.SetState(models.ChunkConnecting, "Refreshing YouTube link...")
+			return err
+		}
+
 		lastErr = err
 	}
 
@@ -343,9 +349,9 @@ func applyRequestHeaders(req *http.Request, headers map[string]string, cookies, 
 	if userAgent != "" {
 		req.Header.Set("User-Agent", userAgent)
 	}
-	// Mobile InnerTube clients do not send desktop web cookies or web Referer to googlevideo.com
-	// (sending them causes HTTP 403 Forbidden on resumed Range requests).
-	if cookies != "" && !(isGoogleVideo && isMobileYTUA) {
+	// Signed googlevideo.com URLs extracted by yt-dlp / InnerTube are self-authenticated via query
+	// signature (sig/n/expire/ip); sending unrelated browser YouTube cookies causes HTTP 403 on Range/Resume.
+	if cookies != "" && !isGoogleVideo {
 		req.Header.Set("Cookie", cookies)
 	}
 	if referer != "" && !(isGoogleVideo && isMobileYTUA) {

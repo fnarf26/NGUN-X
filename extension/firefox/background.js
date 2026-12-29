@@ -4,8 +4,14 @@ const BRIDGE_BASE = 'http://127.0.0.1:45890';
 
 // Per-tab detected media store: Map<tabId, Array<MediaItem>>
 const tabMedia = new Map();
+const inspectedHls = new Map();      // Map<tabId, Set<string>>
+const knownHlsVariants = new Map();  // Map<tabId, Set<string>>
+const tabReqHeaders = new Map();     // Map<tabId, Map<string, Record<string,string>>> (keyed by url & host)
+const tabHostQuery = new Map();      // Map<tabId, Map<string, string>> (recent auth query like ?t=... per host)
 
-const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|ogg|opus|flac|wav)(?:$|[?#])/i;
+const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|m3u8|mpd|mp3|m4a|aac|ogg|opus|flac|wav)(?:$|[?#])/i;
+const HLS_EXT_RE = /\.m3u8(?:$|[?#])/i;
+const IGNORE_SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
 const IGNORE_HOST_RE = /(^|\.)googlevideo\.com$/i; // YouTube page URL itself is extracted cleanly by NGUN-X
 
 const VIDEO_PAGE_PATTERNS = [
@@ -15,6 +21,11 @@ const VIDEO_PAGE_PATTERNS = [
   /^https?:\/\/(?:www\.)?tiktok\.com\/@[^/]+\/video\/\d+/i,
   /^https?:\/\/(?:www\.)?dailymotion\.com\/video\//i,
   /^https?:\/\/(?:www\.)?soundcloud\.com\/[^/]+\/[^/]+/i,
+  /^https?:\/\/(?:www\.)?instagram\.com\/(?:reel|p|tv)\//i,
+  /^https?:\/\/(?:www\.|m\.)?(?:facebook\.com\/(?:watch|.*\/videos\/|reel\/)|fb\.watch\/)/i,
+  /^https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[^/]+\/status\/\d+/i,
+  /^https?:\/\/(?:www\.)?twitch\.tv\/(?:videos\/\d+|[^/]+\/clip\/)/i,
+  /^https?:\/\/(?:www\.)?bilibili\.com\/video\//i,
 ];
 
 function isVideoPageUrl(url) {
@@ -25,6 +36,11 @@ function isVideoPageUrl(url) {
 function isMediaContentType(ct) {
   if (!ct) return '';
   const lower = ct.toLowerCase().split(';')[0].trim();
+  if (lower === 'video/mp2t') return '';
+  if (lower === 'application/vnd.apple.mpegurl' || lower === 'application/x-mpegurl' || lower === 'audio/mpegurl' || lower === 'application/mpegurl') {
+    return 'hls';
+  }
+  if (lower === 'application/dash+xml') return 'dash';
   if (lower.startsWith('video/')) return 'video';
   if (lower.startsWith('audio/')) return 'audio';
   return '';
@@ -34,6 +50,8 @@ function inferExtFromType(ct, url) {
   const m = (url || '').match(MEDIA_EXT_RE);
   if (m) return m[1].toLowerCase();
   const lower = (ct || '').toLowerCase();
+  if (lower.includes('mpegurl')) return 'm3u8';
+  if (lower.includes('dash+xml')) return 'mpd';
   if (lower.includes('mp4')) return 'mp4';
   if (lower.includes('webm')) return 'webm';
   if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
@@ -85,12 +103,264 @@ function updateBadge(tabId) {
   }
 }
 
+function sanitizeTitle(title) {
+  return (title || 'ngunx_media')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .trim()
+    .slice(0, 120) || 'ngunx_media';
+}
+
+function formatDurationShort(sec) {
+  if (!sec || sec <= 0) return '';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function parseHlsAttrs(raw) {
+  const attrs = {};
+  const re = /([A-Z0-9-]+)=("([^"]*)"|[^,]*)/gi;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    attrs[m[1].toUpperCase()] = m[3] !== undefined ? m[3] : m[2].trim();
+  }
+  return attrs;
+}
+
+function resolvePlaylistUri(ref, playlistUrl, fallbackQuery = '') {
+  try {
+    const base = new URL(playlistUrl);
+    const resolved = new URL(ref, base);
+    // Inherit auth query string (?t=...) from parent playlist (or host fallback) onto same-host child URIs
+    if (!resolved.search && resolved.hostname === base.hostname) {
+      if (base.search) {
+        resolved.search = base.search;
+      } else if (fallbackQuery) {
+        resolved.search = fallbackQuery;
+      }
+    }
+    return resolved.toString();
+  } catch {
+    return ref;
+  }
+}
+
+function parseM3U8Manifest(playlistUrl, text, pageTitle, pageUrl, fallbackQuery = '') {
+  if (!text || !text.trimStart().startsWith('#EXTM3U')) return null;
+  const safeTitle = sanitizeTitle(pageTitle);
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  const variants = [];
+  const audioGroups = {};
+  const audioUrls = [];
+  let defaultAudioUrl = '';
+  let pendingAttrs = null;
+  let totalDuration = 0;
+  let segmentCount = 0;
+
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      const attrs = parseHlsAttrs(line.slice('#EXT-X-MEDIA:'.length));
+      if ((attrs.TYPE || '').toUpperCase() === 'AUDIO' && attrs.URI) {
+        const resolvedAudio = resolvePlaylistUri(attrs.URI, playlistUrl, fallbackQuery);
+        const gid = attrs['GROUP-ID'] || 'default';
+        if (!audioGroups[gid] || (attrs.DEFAULT || '').toUpperCase() === 'YES') {
+          audioGroups[gid] = resolvedAudio;
+        }
+        if (!defaultAudioUrl || (attrs.DEFAULT || '').toUpperCase() === 'YES') {
+          defaultAudioUrl = resolvedAudio;
+        }
+        audioUrls.push(resolvedAudio);
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      pendingAttrs = parseHlsAttrs(line.slice('#EXT-X-STREAM-INF:'.length));
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const val = parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
+      if (!Number.isNaN(val) && val > 0) totalDuration += val;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    const resolvedUrl = resolvePlaylistUri(line, playlistUrl, fallbackQuery);
+
+    if (pendingAttrs) {
+      const bw = parseInt(pendingAttrs.BANDWIDTH || '0', 10) || 0;
+      let height = 0;
+      if (pendingAttrs.RESOLUTION) {
+        const parts = pendingAttrs.RESOLUTION.toLowerCase().split('x');
+        if (parts.length === 2) height = parseInt(parts[1], 10) || 0;
+      }
+      const quality =
+        height > 0
+          ? `${height}p`
+          : pendingAttrs.NAME || (bw > 0 ? `${Math.round(bw / 1000)}k` : 'HLS');
+      const audioGroup = pendingAttrs.AUDIO || '';
+      const audioUrl = (audioGroup && audioGroups[audioGroup]) || defaultAudioUrl || '';
+      variants.push({ url: resolvedUrl, audioUrl, bandwidth: bw, height, quality });
+      pendingAttrs = null;
+    } else {
+      segmentCount++;
+    }
+  }
+
+  if (variants.length > 0) {
+    variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+    const seen = new Set();
+    const out = [];
+    for (const v of variants) {
+      if (seen.has(v.url)) continue;
+      seen.add(v.url);
+      out.push({
+        id: `hls-${v.quality}-${Math.abs(v.bandwidth)}`,
+        url: v.url,
+        audioUrl: v.audioUrl || '',
+        isHls: true,
+        kind: 'video',
+        ext: 'mp4',
+        quality: v.quality,
+        size: 0,
+        fileName: `${safeTitle} [${v.quality}].mp4`,
+        label: `${v.quality} MP4 (HLS Stream)`,
+        referer: pageUrl || playlistUrl,
+        source: 'hls-master',
+        detectedAt: Date.now(),
+      });
+    }
+    return { isMaster: true, items: out, audioUrls };
+  }
+
+  if (segmentCount > 0) {
+    const qMatch = playlistUrl.match(/(2160p|1440p|1080p|720p|480p|360p|240p)/i);
+    const quality = qMatch ? qMatch[1].toLowerCase() : 'HLS';
+    const durStr = formatDurationShort(totalDuration);
+    return {
+      isMaster: false,
+      items: [
+        {
+          id: `hls-media-${segmentCount}`,
+          url: playlistUrl,
+          isHls: true,
+          manifestText: text.length <= 512 * 1024 ? text : '',
+          kind: 'video',
+          ext: 'mp4',
+          quality,
+          size: 0,
+          durationText: durStr,
+          fileName: `${safeTitle} [${quality}].mp4`,
+          label: durStr ? `${quality} MP4 (${durStr})` : `${quality} MP4 (HLS Stream)`,
+          referer: pageUrl || playlistUrl,
+          source: 'hls-media',
+          detectedAt: Date.now(),
+        },
+      ],
+    };
+  }
+  return null;
+}
+
+function stripQuery(u) {
+  try {
+    const parsed = new URL(u);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return u;
+  }
+}
+
+function ingestM3U8(tabId, playlistUrl, text, pageTitle, pageUrl) {
+  if (tabId < 0 || !playlistUrl || !text) return;
+
+  let fallbackQuery = '';
+  try {
+    const parsedUrl = new URL(playlistUrl);
+    if (parsedUrl.search) {
+      let qMap = tabHostQuery.get(tabId);
+      if (!qMap) {
+        qMap = new Map();
+        tabHostQuery.set(tabId, qMap);
+      }
+      qMap.set(parsedUrl.hostname, parsedUrl.search);
+    } else {
+      fallbackQuery = tabHostQuery.get(tabId)?.get(parsedUrl.hostname) || '';
+    }
+  } catch {
+    // ignore
+  }
+
+  const parsed = parseM3U8Manifest(playlistUrl, text, pageTitle, pageUrl, fallbackQuery);
+  if (!parsed || !parsed.items.length) return;
+
+  let varSet = knownHlsVariants.get(tabId);
+  if (!varSet) {
+    varSet = new Set();
+    knownHlsVariants.set(tabId, varSet);
+  }
+
+  if (parsed.isMaster) {
+    // Replace any raw unparsed placeholder for this master playlist with its resolution variants
+    const existing = (tabMedia.get(tabId) || []).filter((x) => x.url !== playlistUrl);
+    tabMedia.set(tabId, existing);
+
+    if (Array.isArray(parsed.audioUrls)) {
+      for (const aUrl of parsed.audioUrls) {
+        varSet.add(aUrl);
+        varSet.add(stripQuery(aUrl));
+      }
+    }
+
+    for (let i = parsed.items.length - 1; i >= 0; i--) {
+      varSet.add(parsed.items[i].url);
+      varSet.add(stripQuery(parsed.items[i].url));
+      addMediaForTab(tabId, parsed.items[i]);
+    }
+  } else {
+    const mediaItem = parsed.items[0];
+    const bareUrl = stripQuery(playlistUrl);
+    // If this media playlist matches an already-known master variant (same path), enrich it with the real authenticated URL + manifestText + duration!
+    const existingList = tabMedia.get(tabId) || [];
+    const matchIdx = existingList.findIndex((x) => x.url === playlistUrl || stripQuery(x.url) === bareUrl);
+    if (matchIdx >= 0 && existingList[matchIdx].source === 'hls-master') {
+      existingList[matchIdx] = {
+        ...existingList[matchIdx],
+        url: playlistUrl, // exact authenticated URL with ?t=...
+        manifestText: mediaItem.manifestText || existingList[matchIdx].manifestText || '',
+        durationText: mediaItem.durationText || existingList[matchIdx].durationText || '',
+        label: mediaItem.durationText
+          ? `${existingList[matchIdx].quality} MP4 (${mediaItem.durationText})`
+          : existingList[matchIdx].label,
+      };
+      tabMedia.set(tabId, existingList);
+      try {
+        ext.tabs.sendMessage(tabId, { type: 'NGUNX_TAB_MEDIA_UPDATED', items: existingList }).catch(() => {});
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (varSet.has(playlistUrl) || varSet.has(bareUrl)) return;
+    addMediaForTab(tabId, mediaItem);
+  }
+}
+
 function addMediaForTab(tabId, item) {
   if (tabId < 0 || !item?.url) return;
   const list = tabMedia.get(tabId) || [];
   const idx = list.findIndex((x) => x.url === item.url);
   if (idx >= 0) {
-    list[idx] = { ...list[idx], ...item };
+    const prev = list[idx];
+    const unchanged =
+      prev.fileName === item.fileName &&
+      (prev.size || 0) === (item.size || 0) &&
+      prev.kind === item.kind;
+    if (unchanged) return;
+    list[idx] = { ...prev, ...item };
   } else {
     list.unshift(item);
     if (list.length > 25) list.length = 25;
@@ -104,6 +374,65 @@ function addMediaForTab(tabId, item) {
   } catch {
     // ignore
   }
+}
+
+// Record browser-sent auth/referer/origin headers & query tokens per tab so NGUN-X reproduces authorized CDN requests
+try {
+  const beforeSendOpts = ['requestHeaders'];
+  if (typeof chrome !== 'undefined' && chrome.webRequest?.OnBeforeSendHeadersOptions?.EXTRA_HEADERS) {
+    beforeSendOpts.push('extraHeaders');
+  }
+  ext.webRequest.onBeforeSendHeaders.addListener(
+    (details) => {
+      if (details.tabId < 0) return;
+      let parsed;
+      try {
+        parsed = new URL(details.url);
+      } catch {
+        return;
+      }
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') return;
+
+      if (parsed.search && /[?&](?:t|token|sig|sign|key|auth|e|expires)=/i.test(parsed.search)) {
+        let qMap = tabHostQuery.get(details.tabId);
+        if (!qMap) {
+          qMap = new Map();
+          tabHostQuery.set(details.tabId, qMap);
+        }
+        qMap.set(parsed.hostname, parsed.search);
+      }
+
+      const captured = {};
+      for (const h of details.requestHeaders || []) {
+        const lower = (h.name || '').toLowerCase();
+        if (
+          lower === 'authorization' ||
+          lower === 'referer' ||
+          lower === 'origin' ||
+          (lower.startsWith('x-') && lower !== 'x-client-data' && !lower.startsWith('x-chrome-'))
+        ) {
+          if (h.value) captured[h.name] = h.value;
+        }
+      }
+      if (Object.keys(captured).length > 0) {
+        let hMap = tabReqHeaders.get(details.tabId);
+        if (!hMap) {
+          hMap = new Map();
+          tabReqHeaders.set(details.tabId, hMap);
+        }
+        hMap.set(details.url, captured);
+        hMap.set(parsed.hostname, captured);
+        if (hMap.size > 200) {
+          const firstKey = hMap.keys().next().value;
+          hMap.delete(firstKey);
+        }
+      }
+    },
+    { urls: ['<all_urls>'] },
+    beforeSendOpts
+  );
+} catch {
+  // ignore if extraHeaders unsupported
 }
 
 // Sniff HTTP video/audio network responses across all tabs
@@ -136,17 +465,62 @@ ext.webRequest.onHeadersReceived.addListener(
     const kindFromCT = isMediaContentType(contentType);
     const matchesExt = MEDIA_EXT_RE.test(details.url);
     if (!kindFromCT && !matchesExt) return;
+    if (IGNORE_SEGMENT_RE.test(details.url)) return;
 
-    // Skip tiny < 25 KB tracking/beep fragments unless explicitly requested
-    if (contentLength > 0 && contentLength < 25 * 1024 && kindFromCT === 'video') return;
+    const isHls = kindFromCT === 'hls' || HLS_EXT_RE.test(details.url);
 
-    const mediaKind = kindFromCT || (/\.(mp3|m4a|aac|ogg|opus|flac|wav)/i.test(details.url) ? 'audio' : 'video');
-    const extName = inferExtFromType(contentType, details.url);
+    // Skip tiny < 25 KB tracking/beep fragments for non-playlist video files
+    if (!isHls && contentLength > 0 && contentLength < 25 * 1024 && kindFromCT === 'video') return;
+
+    const mediaKind = isHls
+      ? 'video'
+      : kindFromCT || (/\.(mp3|m4a|aac|ogg|opus|flac|wav)/i.test(details.url) ? 'audio' : 'video');
+    const extName = isHls ? 'mp4' : inferExtFromType(contentType, details.url);
 
     ext.tabs.get(details.tabId, (tab) => {
       if (ext.runtime.lastError) return;
       const pageTitle = tab?.title || '';
       const pageUrl = tab?.url || '';
+
+      if (isHls) {
+        let seenHls = inspectedHls.get(details.tabId);
+        if (!seenHls) {
+          seenHls = new Set();
+          inspectedHls.set(details.tabId, seenHls);
+        }
+        if (seenHls.has(details.url)) return;
+        seenHls.add(details.url);
+
+        fetch(details.url, { credentials: 'include' })
+          .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then((txt) => {
+            if (txt && txt.trimStart().startsWith('#EXTM3U')) {
+              ingestM3U8(details.tabId, details.url, txt, pageTitle, pageUrl);
+              return;
+            }
+            throw new Error('not m3u8');
+          })
+          .catch(() => {
+            const varSet = knownHlsVariants.get(details.tabId);
+            if (varSet && varSet.has(details.url)) return;
+            addMediaForTab(details.tabId, {
+              id: `hls-raw-${Date.now()}`,
+              url: details.url,
+              isHls: true,
+              kind: 'video',
+              ext: 'mp4',
+              quality: 'HLS',
+              size: 0,
+              fileName: `${sanitizeTitle(pageTitle)} [HLS].mp4`,
+              label: 'HLS Stream -> MP4',
+              referer: pageUrl,
+              source: 'network-hls',
+              detectedAt: Date.now(),
+            });
+          });
+        return;
+      }
+
       addMediaForTab(details.tabId, {
         id: `${details.requestId}-${Date.now()}`,
         url: details.url,
@@ -168,19 +542,29 @@ ext.webRequest.onHeadersReceived.addListener(
 ext.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading' && changeInfo.url) {
     tabMedia.delete(tabId);
+    inspectedHls.delete(tabId);
+    knownHlsVariants.delete(tabId);
+    tabReqHeaders.delete(tabId);
+    tabHostQuery.delete(tabId);
     updateBadge(tabId);
   }
-  if ((changeInfo.url || changeInfo.status === 'complete') && tab?.url && isVideoPageUrl(tab.url)) {
-    try {
-      ext.tabs.sendMessage(tabId, { type: 'NGUNX_URL_CHANGED', url: tab.url }).catch(() => {});
-    } catch {
-      // ignore
+  if ((changeInfo.url || changeInfo.status === 'complete') && tab?.url) {
+    if (changeInfo.url || isVideoPageUrl(tab.url)) {
+      try {
+        ext.tabs.sendMessage(tabId, { type: 'NGUNX_URL_CHANGED', url: tab.url }).catch(() => {});
+      } catch {
+        // ignore
+      }
     }
   }
 });
 
 ext.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
+  inspectedHls.delete(tabId);
+  knownHlsVariants.delete(tabId);
+  tabReqHeaders.delete(tabId);
+  tabHostQuery.delete(tabId);
 });
 
 async function getCookiesString(targetUrl) {
@@ -231,20 +615,71 @@ async function probeMediaWithDesktop(targetUrl, pageUrl) {
   return data;
 }
 
-async function sendDownloadToDesktop(payload) {
+async function sendDownloadToDesktop(payload, tabId = -1) {
+  // Always try cookies for the actual media CDN host first, falling back to page host
+  const mediaCookies = await getCookiesString(payload.url);
   const cookieTarget = payload.cookieUrl || payload.referer || payload.url;
-  const cookies = (await getCookiesString(cookieTarget)) || payload.cookies || '';
+  const pageCookies = cookieTarget !== payload.url ? await getCookiesString(cookieTarget) : '';
+  const cookies = mediaCookies || pageCookies || payload.cookies || '';
+
+  // Attach real browser request headers (Authorization / Origin / Referer) captured for this URL/host
+  const headers = { ...(payload.headers || {}) };
+  let effectiveReferer = payload.referer || '';
+  if (tabId >= 0) {
+    const hMap = tabReqHeaders.get(tabId);
+    if (hMap) {
+      let host = '';
+      try {
+        host = new URL(payload.url).hostname;
+      } catch {
+        // ignore
+      }
+      const captured = hMap.get(payload.url) || (host ? hMap.get(host) : null);
+      if (captured) {
+        for (const [k, v] of Object.entries(captured)) {
+          if (k.toLowerCase() === 'referer') {
+            effectiveReferer = v;
+          } else if (!headers[k]) {
+            headers[k] = v;
+          }
+        }
+      }
+    }
+  }
+
+  // If URL still lacks query string and we recorded a token query for that host, inherit it
+  let targetUrl = payload.url;
+  if (tabId >= 0 && payload.isHls) {
+    try {
+      const u = new URL(targetUrl);
+      if (!u.search) {
+        const hostQ = tabHostQuery.get(tabId)?.get(u.hostname);
+        if (hostQ) {
+          u.search = hostQ;
+          targetUrl = u.toString();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const body = {
-    url: payload.url,
+    url: targetUrl,
     audioUrl: payload.audioUrl || '',
     audioSize: payload.audioSize || 0,
+    fileSize: payload.fileSize || 0,
     fileName: payload.fileName || '',
     category: payload.category || '',
     description: payload.description || '',
+    headers,
     cookies,
     userAgent: payload.userAgent || navigator.userAgent,
-    referer: payload.referer || '',
+    referer: effectiveReferer,
     startImmediately: payload.startImmediately !== false,
+    openWindow: payload.openWindow !== false,
+    isHls: Boolean(payload.isHls),
+    hlsManifest: payload.hlsManifest || '',
   };
 
   const resp = await fetch(`${BRIDGE_BASE}/api/v1/downloads`, {
@@ -292,6 +727,14 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg?.type === 'NGUNX_REGISTER_M3U8') {
+    const pageTitle = sender?.tab?.title || msg.title || '';
+    const pageUrl = msg.pageUrl || sender?.tab?.url || '';
+    ingestM3U8(tabId, msg.url, msg.text, pageTitle, pageUrl);
+    sendResponse({ ok: true, items: tabMedia.get(tabId) || [] });
+    return false;
+  }
+
   if (msg?.type === 'NGUNX_CHECK_HEALTH') {
     checkBridgeHealth().then(sendResponse);
     return true;
@@ -305,7 +748,7 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.type === 'NGUNX_SEND_DOWNLOAD') {
-    sendDownloadToDesktop(msg.payload)
+    sendDownloadToDesktop(msg.payload, tabId)
       .then((dl) => sendResponse({ ok: true, download: dl }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

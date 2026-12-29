@@ -47,6 +47,7 @@ export namespace models {
 	    url: string;
 	    audioUrl?: string;
 	    audioSize?: number;
+	    fileSize?: number;
 	    fileName: string;
 	    saveDir: string;
 	    category: string;
@@ -59,6 +60,9 @@ export namespace models {
 	    userAgent: string;
 	    referer: string;
 	    startImmediately: boolean;
+	    openWindow?: boolean;
+	    isHls?: boolean;
+	    hlsManifest?: string;
 	    completionAction?: CompletionAction;
 	
 	    static createFrom(source: any = {}) {
@@ -70,6 +74,7 @@ export namespace models {
 	        this.url = source["url"];
 	        this.audioUrl = source["audioUrl"];
 	        this.audioSize = source["audioSize"];
+	        this.fileSize = source["fileSize"];
 	        this.fileName = source["fileName"];
 	        this.saveDir = source["saveDir"];
 	        this.category = source["category"];
@@ -82,6 +87,9 @@ export namespace models {
 	        this.userAgent = source["userAgent"];
 	        this.referer = source["referer"];
 	        this.startImmediately = source["startImmediately"];
+	        this.openWindow = source["openWindow"];
+	        this.isHls = source["isHls"];
+	        this.hlsManifest = source["hlsManifest"];
 	        this.completionAction = this.convertValues(source["completionAction"], CompletionAction);
 	    }
 	

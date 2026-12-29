@@ -115,6 +115,7 @@ type AddDownloadRequest struct {
 	URL              string            `json:"url"`
 	AudioURL         string            `json:"audioUrl,omitempty"`
 	AudioSize        int64             `json:"audioSize,omitempty"`
+	FileSize         int64             `json:"fileSize,omitempty"`
 	FileName         string            `json:"fileName"`
 	SaveDir          string            `json:"saveDir"`
 	Category         string            `json:"category"`
@@ -127,6 +128,9 @@ type AddDownloadRequest struct {
 	UserAgent        string            `json:"userAgent"`
 	Referer          string            `json:"referer"`
 	StartImmediately bool              `json:"startImmediately"`
+	OpenWindow       bool              `json:"openWindow,omitempty"`
+	IsHLS            bool              `json:"isHls,omitempty"`
+	HLSManifest      string            `json:"hlsManifest,omitempty"`
 	CompletionAction *CompletionAction `json:"completionAction,omitempty"`
 }
 

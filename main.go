@@ -5,6 +5,7 @@ import (
 	"embed"
 	"log"
 	"os"
+	"time"
 
 	"ngun-x/app/controllers"
 	"ngun-x/bootstrap"
@@ -100,6 +101,10 @@ func runChildOSWindow(mode string) {
 		},
 		OnStartup: func(ctx context.Context) {
 			childCtrl.SetContext(ctx)
+			go func() {
+				time.Sleep(90 * time.Millisecond)
+				childCtrl.BringToFront()
+			}()
 		},
 		Bind: []any{
 			childCtrl,

@@ -64,7 +64,7 @@ func (c *ChildController) BringToFront() {
 	runtime.WindowShow(ctx)
 	runtime.WindowSetAlwaysOnTop(ctx, true)
 	go func() {
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(240 * time.Millisecond)
 		runtime.WindowSetAlwaysOnTop(ctx, false)
 	}()
 }

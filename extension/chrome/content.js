@@ -1,22 +1,114 @@
-// NGUN-X Content Script — Minimalist IDM-style Floating Media Bar (Shadow DOM)
+// NGUN-X Content Script — Minimalist IDM-style Floating Media Bar (Zero-Flicker Shadow DOM)
 (() => {
-  if (window.top !== window) return;
-
+  const isTopFrame = window.top === window;
   const ext = typeof browser !== 'undefined' ? browser : chrome;
   const HOST_ID = 'ngunx-media-overlay-host';
+
+  // Relay #EXTM3U playlists captured by page_sniffer.js (works in both top page and iframes)
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || !ev.data) return;
+    if (ev.data.type === 'NGUNX_PAGE_M3U8' && ev.data.url && ev.data.text) {
+      try {
+        ext.runtime.sendMessage({
+          type: 'NGUNX_REGISTER_M3U8',
+          url: ev.data.url,
+          text: ev.data.text,
+          pageUrl: ev.data.pageUrl || location.href,
+          title: ev.data.title || document.title || '',
+        }).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  });
+  try {
+    window.postMessage({ type: 'NGUNX_CONTENT_READY' }, '*');
+  } catch {
+    // ignore
+  }
+
+  // Inside <iframe>s: only sniff <video>/<audio> DOM sources & forward to background, no duplicate UI
+  if (!isTopFrame) {
+    let lastIframeKey = '';
+    const scanIframeMedia = () => {
+      const found = [];
+      const seen = new Set();
+      document.querySelectorAll('video, audio').forEach((el) => {
+        const isAudio = el.tagName === 'AUDIO';
+        const urls = [];
+        if (el.currentSrc) urls.push(el.currentSrc);
+        if (el.src) urls.push(el.src);
+        el.querySelectorAll('source').forEach((s) => s.src && urls.push(s.src));
+        for (const u of urls) {
+          if (!u || u.startsWith('blob:') || u.startsWith('data:') || seen.has(u)) continue;
+          seen.add(u);
+          const extName = /\.m3u8/i.test(u) ? 'mp4' : isAudio ? 'mp3' : 'mp4';
+          found.push({
+            id: `iframe-${found.length + 1}`,
+            url: u,
+            kind: isAudio ? 'audio' : 'video',
+            ext: extName,
+            size: 0,
+            fileName: `${(document.title || 'video').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 100)}.${extName}`,
+            referer: location.href,
+            source: 'iframe-dom',
+          });
+        }
+      });
+      const key = found.map((x) => x.url).join('|');
+      if (found.length > 0 && key !== lastIframeKey) {
+        lastIframeKey = key;
+        ext.runtime.sendMessage({ type: 'NGUNX_REGISTER_DOM_MEDIA', items: found }).catch(() => {});
+      }
+    };
+    scanIframeMedia();
+    document.addEventListener('play', scanIframeMedia, true);
+    setTimeout(scanIframeMedia, 1200);
+    return;
+  }
 
   let overlayEnabled = true;
   let dismissedForPage = false;
   let lastPageUrl = location.href;
   let networkMedia = [];
   let domMedia = [];
+  let lastSentDomKey = '';
   let probedResult = null;
   let probeLoading = false;
   let probeError = '';
+  let probePromise = null;
+  let autoProbeScheduledForUrl = '';
   let dropdownOpen = false;
   let toastText = '';
   let toastIsError = false;
+  let toastTimer = null;
   let anchoredVideoEl = null;
+  let sendingFormatId = '';
+
+  // Stable Shadow DOM references (never torn down while visible -> zero flicker)
+  let hostEl = null;
+  let shadow = null;
+  let rootEl = null;
+  let pillEl = null;
+  let mainBtnEl = null;
+  let pillLabelEl = null;
+  let pillBadgeEl = null;
+  let toggleBtnEl = null;
+  let panelEl = null;
+  let panelHdrEl = null;
+  let panelSubEl = null;
+  let panelBodyEl = null;
+  let toastEl = null;
+
+  let lastPos = { top: -1, right: -1 };
+  let customPos = null;
+  let dragState = null;
+  let suppressClickUntil = 0;
+  let posRaf = 0;
+  let lastPanelKey = '';
+  let lastDropdownOpen = false;
+  let lastPillKey = '';
+  let lastToastKey = '';
 
   const VIDEO_PAGE_PATTERNS = [
     /^https?:\/\/(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?.*v=|shorts\/|live\/)/i,
@@ -25,6 +117,11 @@
     /^https?:\/\/(?:www\.)?tiktok\.com\/@[^/]+\/video\/\d+/i,
     /^https?:\/\/(?:www\.)?dailymotion\.com\/video\//i,
     /^https?:\/\/(?:www\.)?soundcloud\.com\/[^/]+\/[^/]+/i,
+    /^https?:\/\/(?:www\.)?instagram\.com\/(?:reel|p|tv)\//i,
+    /^https?:\/\/(?:www\.|m\.)?(?:facebook\.com\/(?:watch|.*\/videos\/|reel\/)|fb\.watch\/)/i,
+    /^https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/[^/]+\/status\/\d+/i,
+    /^https?:\/\/(?:www\.)?twitch\.tv\/(?:videos\/\d+|[^/]+\/clip\/)/i,
+    /^https?:\/\/(?:www\.)?bilibili\.com\/video\//i,
   ];
 
   const isVideoPage = () => VIDEO_PAGE_PATTERNS.some((re) => re.test(location.href));
@@ -86,12 +183,16 @@
     anchoredVideoEl = bestVideo;
     domMedia = found;
 
-    if (found.length > 0) {
+    const nextKey = found.map((x) => x.url).join('|');
+    if (found.length > 0 && nextKey !== lastSentDomKey) {
+      lastSentDomKey = nextKey;
       try {
         ext.runtime.sendMessage({ type: 'NGUNX_REGISTER_DOM_MEDIA', items: found }).catch(() => {});
       } catch {
         // ignore
       }
+    } else if (found.length === 0) {
+      lastSentDomKey = '';
     }
   }
 
@@ -113,31 +214,66 @@
     return Boolean(anchoredVideoEl || document.querySelector('audio'));
   }
 
+  function clampPosition(top, right) {
+    const pillRect = pillEl ? pillEl.getBoundingClientRect() : null;
+    const pillW = pillRect && pillRect.width > 0 ? pillRect.width : 220;
+    const pillH = pillRect && pillRect.height > 0 ? pillRect.height : 36;
+    const maxTop = Math.max(8, window.innerHeight - pillH - 8);
+    const maxRight = Math.max(8, window.innerWidth - pillW - 8);
+    return {
+      top: Math.round(Math.max(8, Math.min(maxTop, top))),
+      right: Math.round(Math.max(8, Math.min(maxRight, right))),
+    };
+  }
+
   function computePosition() {
+    if (customPos) {
+      return clampPosition(customPos.top, customPos.right);
+    }
     if (anchoredVideoEl && document.contains(anchoredVideoEl)) {
       const r = anchoredVideoEl.getBoundingClientRect();
       if (r.width >= 200 && r.height >= 120 && r.bottom > 40 && r.top < window.innerHeight - 40) {
-        const top = Math.max(12, Math.min(window.innerHeight - 54, r.top + 10));
-        const right = Math.max(12, window.innerWidth - r.right + 10);
+        const top = Math.round(Math.max(12, Math.min(window.innerHeight - 54, r.top + 10)));
+        const right = Math.round(Math.max(12, window.innerWidth - r.right + 10));
         return { top, right };
       }
     }
     return { top: 18, right: 18 };
   }
 
-  // Build isolated Shadow DOM UI matching official NGUN-X theme
-  let hostEl = null;
-  let shadow = null;
-  let rootEl = null;
+  function updatePosition() {
+    posRaf = 0;
+    if (!hostEl) return;
+    const pos = computePosition();
+    if (pos.top !== lastPos.top) {
+      lastPos.top = pos.top;
+      hostEl.style.top = `${pos.top}px`;
+    }
+    if (pos.right !== lastPos.right) {
+      lastPos.right = pos.right;
+      hostEl.style.right = `${pos.right}px`;
+    }
+    if (rootEl) {
+      // Flip dropdown alignment if dragged near left viewport edge so panel stays visible
+      rootEl.classList.toggle('align-left', pos.right > window.innerWidth - 348);
+    }
+  }
+
+  function schedulePositionUpdate() {
+    if (!hostEl || posRaf) return;
+    posRaf = requestAnimationFrame(updatePosition);
+  }
 
   function ensureShadowHost() {
     if (hostEl && document.documentElement.contains(hostEl)) return;
+
     hostEl = document.createElement('div');
     hostEl.id = HOST_ID;
     hostEl.style.all = 'initial';
     hostEl.style.position = 'fixed';
     hostEl.style.zIndex = '2147483647';
     hostEl.style.pointerEvents = 'none';
+    lastPos = { top: -1, right: -1 };
     shadow = hostEl.attachShadow({ mode: 'open' });
 
     const style = document.createElement('style');
@@ -152,11 +288,14 @@
         gap: 6px;
         color: #094154;
       }
+      .wrap.align-left {
+        align-items: flex-start;
+      }
       .pill {
         display: inline-flex;
         align-items: center;
-        gap: 8px;
-        padding: 5px 8px 5px 7px;
+        gap: 6px;
+        padding: 5px 8px 5px 6px;
         border-radius: 12px;
         background: rgba(9, 65, 84, 0.94);
         backdrop-filter: blur(10px);
@@ -164,11 +303,35 @@
         border: 1px solid rgba(193, 204, 223, 0.35);
         box-shadow: 0 10px 26px rgba(9, 65, 84, 0.34);
         color: #ffffff;
-        transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+        cursor: grab;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: none;
+        transition: background 0.15s ease, box-shadow 0.15s ease;
       }
       .pill:hover {
         background: #094154;
         box-shadow: 0 12px 30px rgba(9, 65, 84, 0.44);
+      }
+      .pill.dragging,
+      .pill.dragging * {
+        cursor: grabbing !important;
+      }
+      .drag-grip {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 14px;
+        height: 20px;
+        color: rgba(193, 204, 223, 0.72);
+        font-size: 12px;
+        letter-spacing: -2px;
+        line-height: 1;
+        flex-shrink: 0;
+        cursor: grab;
+      }
+      .pill:hover .drag-grip {
+        color: #ffffff;
       }
       .main-btn {
         all: unset;
@@ -194,12 +357,13 @@
       .badge {
         display: inline-flex;
         align-items: center;
-        padding: 1px 6px;
+        padding: 1px 7px;
         border-radius: 999px;
         font-size: 10px;
         font-weight: 700;
         background: #2BA1B9;
         color: #ffffff;
+        white-space: nowrap;
       }
       .badge.audio {
         background: #C5B095;
@@ -227,13 +391,15 @@
         color: #ffffff;
       }
       .panel {
-        width: 315px;
+        width: 332px;
         max-width: calc(100vw - 24px);
         background: #ffffff;
         border: 1px solid #C1CCDF;
         border-radius: 14px;
         box-shadow: 0 18px 42px rgba(9, 65, 84, 0.28);
         overflow: hidden;
+      }
+      .panel.panel-open {
         animation: ngunxPop 0.14s ease-out;
       }
       @keyframes ngunxPop {
@@ -250,6 +416,13 @@
         font-size: 11px;
         font-weight: 700;
         color: #094154;
+        cursor: grab;
+        user-select: none;
+        -webkit-user-select: none;
+        touch-action: none;
+      }
+      .panel-hdr.dragging {
+        cursor: grabbing;
       }
       .panel-hdr .sub {
         font-weight: 600;
@@ -257,7 +430,7 @@
         font-size: 10px;
       }
       .panel-body {
-        max-height: 250px;
+        max-height: 270px;
         overflow-y: auto;
         padding: 6px;
         display: flex;
@@ -270,7 +443,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 8px 10px;
+        padding: 7px 10px;
         border-radius: 10px;
         border: 1px solid rgba(193, 204, 223, 0.65);
         background: #F8FAFC;
@@ -279,15 +452,43 @@
         color: #094154;
         transition: border-color 0.15s ease, background 0.15s ease;
       }
-      .fmt-btn:hover {
+      .fmt-btn:hover:not(:disabled) {
         border-color: #2BA1B9;
         background: rgba(43, 161, 185, 0.1);
+      }
+      .fmt-btn:disabled {
+        opacity: 0.65;
+        cursor: wait;
+      }
+      .fmt-left {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
+      .fmt-q {
+        flex-shrink: 0;
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-size: 10px;
+        font-weight: 800;
+        background: #094154;
+        color: #ffffff;
+      }
+      .fmt-q.hd {
+        background: #2BA1B9;
+      }
+      .fmt-q.audio {
+        background: #C5B095;
+        color: #094154;
       }
       .fmt-label {
         font-weight: 600;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        font-size: 11px;
       }
       .fmt-meta {
         flex-shrink: 0;
@@ -339,126 +540,51 @@
 
     rootEl = document.createElement('div');
     rootEl.className = 'wrap';
-    shadow.appendChild(rootEl);
-    (document.body || document.documentElement).appendChild(hostEl);
-  }
 
-  function showToast(msg, isErr = false) {
-    toastText = msg;
-    toastIsError = isErr;
-    render();
-    setTimeout(() => {
-      if (toastText === msg) {
-        toastText = '';
-        render();
-      }
-    }, 3200);
-  }
+    // 1. Persistent Pill
+    pillEl = document.createElement('div');
+    pillEl.className = 'pill';
 
-  async function triggerProbeIfNeeded() {
-    if (!isVideoPage() || probeLoading) return;
-    if (probedResult && probedResult.url === location.href) return;
-    probeLoading = true;
-    probeError = '';
-    render();
-    try {
-      const resp = await ext.runtime.sendMessage({
-        type: 'NGUNX_PROBE_PAGE',
-        url: location.href,
-        referer: location.href,
-      });
-      if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
-        probedResult = resp.result;
-      } else {
-        probeError = resp?.error || 'Could not detect video streams. Make sure NGUN-X Desktop is running.';
-      }
-    } catch (e) {
-      probeError = e?.message || 'NGUN-X Desktop is not running on 127.0.0.1:45890.';
-    } finally {
-      probeLoading = false;
-      render();
-    }
-  }
+    const gripEl = document.createElement('span');
+    gripEl.className = 'drag-grip';
+    gripEl.title = 'Drag to move';
+    gripEl.textContent = '⋮⋮';
 
-  async function sendToNgunX(payload) {
-    try {
-      const resp = await ext.runtime.sendMessage({ type: 'NGUNX_SEND_DOWNLOAD', payload });
-      if (resp?.ok) {
-        dropdownOpen = false;
-        showToast(`Sent to NGUN-X: ${payload.fileName || 'Media'} ✓`);
-      } else {
-        showToast(resp?.error || 'Start NGUN-X Desktop app first (127.0.0.1:45890)', true);
-      }
-    } catch {
-      showToast('Cannot reach NGUN-X Desktop (127.0.0.1:45890)', true);
-    }
-  }
+    mainBtnEl = document.createElement('button');
+    mainBtnEl.type = 'button';
+    mainBtnEl.className = 'main-btn';
 
-  function render() {
-    if (!shouldShowBar()) {
-      if (hostEl) {
-        hostEl.remove();
-        hostEl = null;
-      }
-      return;
-    }
+    const logoImg = document.createElement('img');
+    logoImg.className = 'logo';
+    logoImg.src = ext.runtime.getURL('icons/icon32.png');
+    logoImg.alt = 'NGUN-X';
 
-    ensureShadowHost();
-    const pos = computePosition();
-    hostEl.style.top = `${pos.top}px`;
-    hostEl.style.right = `${pos.right}px`;
+    pillLabelEl = document.createElement('span');
+    pillBadgeEl = document.createElement('span');
+    pillBadgeEl.className = 'badge';
 
-    const items = getCombinedMedia();
-    const hasAudioOnly =
-      !isVideoPage() &&
-      items.length > 0 &&
-      items.every((i) => i.kind === 'audio');
-
-    const pillLabel = hasAudioOnly ? 'Download this audio' : 'Download this video';
-    const countLabel =
-      probedResult?.media?.formats?.length
-        ? `${probedResult.media.formats.length}`
-        : items.length > 0
-        ? `${items.length}`
-        : isVideoPage()
-        ? 'HD'
-        : 'Media';
-
-    const logoUrl = ext.runtime.getURL('icons/icon32.png');
-
-    rootEl.innerHTML = '';
-
-    // 1. Minimalist Pill
-    const pill = document.createElement('div');
-    pill.className = 'pill';
-
-    const mainBtn = document.createElement('button');
-    mainBtn.type = 'button';
-    mainBtn.className = 'main-btn';
-    mainBtn.innerHTML = `
-      <img class="logo" src="${logoUrl}" alt="NGUN-X" />
-      <span>${pillLabel}</span>
-      <span class="badge ${hasAudioOnly ? 'audio' : ''}">${countLabel}</span>
-    `;
-    mainBtn.addEventListener('click', (e) => {
+    mainBtnEl.appendChild(logoImg);
+    mainBtnEl.appendChild(pillLabelEl);
+    mainBtnEl.appendChild(pillBadgeEl);
+    mainBtnEl.addEventListener('click', (e) => {
       e.stopPropagation();
       dropdownOpen = !dropdownOpen;
       render();
-      if (dropdownOpen && isVideoPage()) {
+      if (dropdownOpen && !probedResult && !probeLoading && (isVideoPage() || getCombinedMedia().length === 0)) {
         triggerProbeIfNeeded();
       }
     });
 
-    const toggleBtn = document.createElement('button');
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'icon-btn';
-    toggleBtn.title = 'Choose quality / stream';
-    toggleBtn.textContent = dropdownOpen ? '▴' : '▾';
-    toggleBtn.addEventListener('click', (e) => {
+    toggleBtnEl = document.createElement('button');
+    toggleBtnEl.type = 'button';
+    toggleBtnEl.className = 'icon-btn';
+    toggleBtnEl.title = 'Choose quality / resolution';
+    toggleBtnEl.textContent = '▾';
+    toggleBtnEl.addEventListener('click', (e) => {
       e.stopPropagation();
       dropdownOpen = !dropdownOpen;
       render();
-      if (dropdownOpen && isVideoPage()) {
+      if (dropdownOpen && !probedResult && !probeLoading && (isVideoPage() || getCombinedMedia().length === 0)) {
         triggerProbeIfNeeded();
       }
     });
@@ -475,133 +601,509 @@
       render();
     });
 
-    pill.appendChild(mainBtn);
-    pill.appendChild(toggleBtn);
-    pill.appendChild(closeBtn);
-    rootEl.appendChild(pill);
+    pillEl.appendChild(gripEl);
+    pillEl.appendChild(mainBtnEl);
+    pillEl.appendChild(toggleBtnEl);
+    pillEl.appendChild(closeBtn);
+    rootEl.appendChild(pillEl);
 
-    // 2. Dropdown Quality / Stream Picker
-    if (dropdownOpen) {
-      const panel = document.createElement('div');
-      panel.className = 'panel';
-
-      const hdr = document.createElement('div');
-      hdr.className = 'panel-hdr';
-      hdr.innerHTML = `
-        <span>NGUN-X Media Catcher</span>
-        <span class="sub">${isVideoPage() ? (probedResult?.media?.platform || 'Video Page') : `${items.length} stream(s)`}</span>
-      `;
-      panel.appendChild(hdr);
-
-      const body = document.createElement('div');
-      body.className = 'panel-body';
-
-      if (isVideoPage()) {
-        if (probeLoading) {
-          body.innerHTML = `<div class="status-box">Detecting video &amp; audio qualities via NGUN-X...</div>`;
-        } else if (probeError) {
-          body.innerHTML = `<div class="status-box err">${probeError}</div>`;
-        } else if (probedResult?.media?.formats?.length) {
-          for (const fmt of probedResult.media.formats) {
-            const totalSize = (fmt.fileSize || 0) + (fmt.audioSize || 0);
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'fmt-btn';
-            btn.innerHTML = `
-              <span class="fmt-label" title="${fmt.label}">${fmt.label}</span>
-              <span class="fmt-meta">${totalSize > 0 ? formatBytes(totalSize) : fmt.container.toUpperCase()}</span>
-            `;
-            btn.addEventListener('click', () => {
-              sendToNgunX({
-                url: fmt.url,
-                audioUrl: fmt.audioUrl || '',
-                audioSize: fmt.audioSize || 0,
-                fileName: fmt.suggestedName,
-                category: fmt.category || (fmt.hasVideo ? 'Video' : 'Music'),
-                userAgent: fmt.userAgent || navigator.userAgent,
-                referer: fmt.referer || location.href,
-                cookieUrl: location.href,
-                description: probedResult.media?.author
-                  ? `${probedResult.media.platform} • ${probedResult.media.author}`
-                  : location.hostname,
-                startImmediately: true,
-              });
-            });
-            body.appendChild(btn);
-          }
+    // Suppress accidental click when user just finished dragging
+    pillEl.addEventListener(
+      'click',
+      (e) => {
+        if (Date.now() < suppressClickUntil) {
+          e.stopPropagation();
+          e.preventDefault();
         }
-      } else if (items.length > 0) {
-        for (const it of items) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'fmt-btn';
-          btn.innerHTML = `
-            <span class="fmt-label" title="${it.fileName}">${it.fileName}</span>
-            <span class="fmt-meta">${it.size > 0 ? formatBytes(it.size) : (it.ext || 'MEDIA').toUpperCase()}</span>
-          `;
-          btn.addEventListener('click', () => {
-            sendToNgunX({
+      },
+      true
+    );
+
+    const attachDragSource = (handleEl, ignoreSelector) => {
+      handleEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (ignoreSelector && e.target?.closest && e.target.closest(ignoreSelector)) return;
+        const startPos = computePosition();
+        dragState = {
+          startX: e.clientX,
+          startY: e.clientY,
+          startTop: startPos.top,
+          startRight: startPos.right,
+          moved: false,
+        };
+      });
+    };
+
+    attachDragSource(pillEl, '.icon-btn.close');
+
+    if (!window.__ngunxDragListenersAttached) {
+      window.__ngunxDragListenersAttached = true;
+      window.addEventListener(
+        'pointermove',
+        (e) => {
+          if (!dragState) return;
+          const dx = e.clientX - dragState.startX;
+          const dy = e.clientY - dragState.startY;
+          if (!dragState.moved && Math.hypot(dx, dy) < 5) return;
+          if (!dragState.moved) {
+            dragState.moved = true;
+            if (pillEl) pillEl.classList.add('dragging');
+            if (panelHdrEl) panelHdrEl.classList.add('dragging');
+          }
+          customPos = clampPosition(dragState.startTop + dy, dragState.startRight - dx);
+          updatePosition();
+        },
+        true
+      );
+
+      const finishDrag = () => {
+        if (!dragState) return;
+        if (dragState.moved) {
+          suppressClickUntil = Date.now() + 200;
+        }
+        dragState = null;
+        if (pillEl) pillEl.classList.remove('dragging');
+        if (panelHdrEl) panelHdrEl.classList.remove('dragging');
+      };
+
+      window.addEventListener('pointerup', finishDrag, true);
+      window.addEventListener('pointercancel', finishDrag, true);
+    }
+
+    // 2. Persistent Dropdown Quality Picker Panel
+    panelEl = document.createElement('div');
+    panelEl.className = 'panel';
+    panelEl.style.display = 'none';
+
+    const hdr = document.createElement('div');
+    panelHdrEl = hdr;
+    hdr.className = 'panel-hdr';
+    const hdrTitle = document.createElement('span');
+    hdrTitle.textContent = 'NGUN-X Media Catcher';
+    panelSubEl = document.createElement('span');
+    panelSubEl.className = 'sub';
+    hdr.appendChild(hdrTitle);
+    hdr.appendChild(panelSubEl);
+    attachDragSource(hdr, '');
+    panelEl.appendChild(hdr);
+
+    panelBodyEl = document.createElement('div');
+    panelBodyEl.className = 'panel-body';
+    panelEl.appendChild(panelBodyEl);
+
+    const ftr = document.createElement('div');
+    ftr.className = 'panel-ftr';
+    const addUrlBtn = document.createElement('button');
+    addUrlBtn.type = 'button';
+    addUrlBtn.className = 'link-btn';
+    addUrlBtn.textContent = 'Open in NGUN-X Add URL →';
+    addUrlBtn.addEventListener('click', async () => {
+      const captured = getCombinedMedia();
+      const targetParam = !isVideoPage() && captured.length > 0 ? captured[0].url : location.href;
+      const resp = await ext.runtime.sendMessage({
+        type: 'NGUNX_OPEN_WINDOW',
+        mode: 'add-url',
+        param: targetParam,
+      }).catch(() => null);
+      if (!resp?.ok) {
+        showToast('Start NGUN-X Desktop first (127.0.0.1:45890)', true);
+      } else {
+        dropdownOpen = false;
+        render();
+      }
+    });
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'link-btn';
+    refreshBtn.textContent = 'Refresh';
+    refreshBtn.addEventListener('click', () => {
+      probedResult = null;
+      probeError = '';
+      lastPanelKey = '';
+      scanDomMedia();
+      triggerProbeIfNeeded(true);
+    });
+
+    ftr.appendChild(addUrlBtn);
+    ftr.appendChild(refreshBtn);
+    panelEl.appendChild(ftr);
+    rootEl.appendChild(panelEl);
+
+    // 3. Persistent Toast
+    toastEl = document.createElement('div');
+    toastEl.className = 'toast';
+    toastEl.style.display = 'none';
+    rootEl.appendChild(toastEl);
+
+    shadow.appendChild(rootEl);
+    (document.body || document.documentElement).appendChild(hostEl);
+
+    lastPillKey = '';
+    lastPanelKey = '';
+    lastToastKey = '';
+    lastDropdownOpen = false;
+  }
+
+  function showToast(msg, isErr = false) {
+    toastText = msg;
+    toastIsError = isErr;
+    if (toastTimer) clearTimeout(toastTimer);
+    render();
+    toastTimer = setTimeout(() => {
+      if (toastText === msg) {
+        toastText = '';
+        render();
+      }
+    }, 3200);
+  }
+
+  async function triggerProbeIfNeeded(force = false) {
+    const targetUrl = location.href;
+    if (!/^https?:\/\//i.test(targetUrl)) return;
+    if (!force && probedResult && probedResult.url === targetUrl) return;
+    if (probePromise) return probePromise;
+
+    probeLoading = true;
+    probeError = '';
+    render();
+
+    probePromise = (async () => {
+      try {
+        const resp = await ext.runtime.sendMessage({
+          type: 'NGUNX_PROBE_PAGE',
+          url: targetUrl,
+          referer: targetUrl,
+        });
+        if (location.href !== targetUrl) return;
+        if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
+          probedResult = resp.result;
+          probeError = '';
+        } else if (resp?.ok && resp.result?.fileName && resp.result?.finalUrl && !isVideoPage()) {
+          probedResult = resp.result;
+          probeError = '';
+        } else if (isVideoPage()) {
+          probeError = resp?.error || 'Could not detect video streams. Make sure NGUN-X Desktop is running.';
+        }
+      } catch (e) {
+        if (location.href === targetUrl && isVideoPage()) {
+          probeError = e?.message || 'NGUN-X Desktop is not running on 127.0.0.1:45890.';
+        }
+      } finally {
+        probeLoading = false;
+        probePromise = null;
+        render();
+      }
+    })();
+
+    return probePromise;
+  }
+
+  function scheduleAutoProbe() {
+    const targetUrl = location.href;
+    if (autoProbeScheduledForUrl === targetUrl) return;
+    if (!isVideoPage() && !anchoredVideoEl) return;
+    autoProbeScheduledForUrl = targetUrl;
+    setTimeout(() => {
+      if (location.href !== targetUrl || dismissedForPage || !overlayEnabled) return;
+      if (isVideoPage() || getCombinedMedia().length === 0) {
+        triggerProbeIfNeeded();
+      }
+    }, 250);
+  }
+
+  async function sendToNgunX(payload, formatId = '') {
+    sendingFormatId = formatId || 'sending';
+    render();
+    try {
+      const resp = await ext.runtime.sendMessage({
+        type: 'NGUNX_SEND_DOWNLOAD',
+        payload: {
+          ...payload,
+          startImmediately: true,
+          openWindow: true,
+        },
+      });
+      if (resp?.ok) {
+        dropdownOpen = false;
+        sendingFormatId = '';
+        showToast(`Downloading in NGUN-X: ${payload.fileName || 'Media'} ✓`);
+      } else {
+        sendingFormatId = '';
+        showToast(resp?.error || 'Start NGUN-X Desktop app first (127.0.0.1:45890)', true);
+      }
+    } catch {
+      sendingFormatId = '';
+      showToast('Cannot reach NGUN-X Desktop (127.0.0.1:45890)', true);
+    }
+  }
+
+  function getFormatBadgeText(fmt) {
+    if (!fmt.hasVideo) return fmt.container ? fmt.container.toUpperCase() : 'AUDIO';
+    return fmt.quality || (fmt.container ? fmt.container.toUpperCase() : 'VIDEO');
+  }
+
+  function getFormatDescText(fmt) {
+    if (!fmt.hasVideo) return fmt.label;
+    const parts = [fmt.container ? fmt.container.toUpperCase() : 'MP4'];
+    if (fmt.videoCodec) parts.push(fmt.videoCodec);
+    parts.push(fmt.hasAudio ? 'Video + Audio' : 'Video Only');
+    return parts.join(' • ');
+  }
+
+  function renderPanelBody(formats, items) {
+    panelBodyEl.innerHTML = '';
+
+    if (formats.length > 0) {
+      for (const fmt of formats) {
+        const totalSize = (fmt.fileSize || 0) + (fmt.audioSize || 0);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fmt-btn';
+        btn.disabled = sendingFormatId === fmt.id;
+
+        const qBadge = getFormatBadgeText(fmt);
+        const qNum = parseInt(qBadge, 10);
+        const badgeCls = !fmt.hasVideo ? 'audio' : qNum >= 720 ? 'hd' : '';
+        const desc = getFormatDescText(fmt);
+
+        const left = document.createElement('span');
+        left.className = 'fmt-left';
+        const qSpan = document.createElement('span');
+        qSpan.className = `fmt-q ${badgeCls}`;
+        qSpan.textContent = qBadge;
+        const lblSpan = document.createElement('span');
+        lblSpan.className = 'fmt-label';
+        lblSpan.title = `${fmt.label} — ${fmt.suggestedName}`;
+        lblSpan.textContent = desc;
+        left.appendChild(qSpan);
+        left.appendChild(lblSpan);
+
+        const metaSpan = document.createElement('span');
+        metaSpan.className = 'fmt-meta';
+        metaSpan.textContent =
+          sendingFormatId === fmt.id
+            ? 'Starting...'
+            : totalSize > 0
+            ? `${formatBytes(totalSize)} ↓`
+            : `${(fmt.container || 'MP4').toUpperCase()} ↓`;
+
+        btn.appendChild(left);
+        btn.appendChild(metaSpan);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          sendToNgunX(
+            {
+              url: fmt.url,
+              audioUrl: fmt.audioUrl || '',
+              audioSize: fmt.audioSize || 0,
+              fileSize: fmt.fileSize || 0,
+              fileName: fmt.suggestedName,
+              category: fmt.category || (fmt.hasVideo ? 'Video' : 'Music'),
+              userAgent: fmt.userAgent || navigator.userAgent,
+              referer: fmt.referer || location.href,
+              cookieUrl: location.href,
+              description: probedResult?.media?.author
+                ? `${probedResult.media.platform} • ${probedResult.media.author}`
+                : location.hostname,
+            },
+            fmt.id
+          );
+        });
+        panelBodyEl.appendChild(btn);
+      }
+      return;
+    }
+
+    if (items.length > 0) {
+      for (const it of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fmt-btn';
+        btn.disabled = sendingFormatId === it.id;
+
+        const qBadge = it.quality || (it.ext || 'MEDIA').toUpperCase();
+        const qNum = parseInt(qBadge, 10);
+        const badgeCls = it.kind === 'audio' ? 'audio' : qNum >= 720 || it.isHls ? 'hd' : '';
+        const displayLabel = it.label || it.fileName;
+
+        const left = document.createElement('span');
+        left.className = 'fmt-left';
+        const qSpan = document.createElement('span');
+        qSpan.className = `fmt-q ${badgeCls}`;
+        qSpan.textContent = qBadge;
+        const lblSpan = document.createElement('span');
+        lblSpan.className = 'fmt-label';
+        lblSpan.title = it.fileName;
+        lblSpan.textContent = displayLabel;
+        left.appendChild(qSpan);
+        left.appendChild(lblSpan);
+
+        const metaSpan = document.createElement('span');
+        metaSpan.className = 'fmt-meta';
+        metaSpan.textContent =
+          sendingFormatId === it.id
+            ? 'Starting...'
+            : it.size > 0
+            ? `${formatBytes(it.size)} ↓`
+            : it.durationText
+            ? `${it.durationText} ↓`
+            : `${(it.ext || 'MP4').toUpperCase()} ↓`;
+
+        btn.appendChild(left);
+        btn.appendChild(metaSpan);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          sendToNgunX(
+            {
               url: it.url,
+              audioUrl: it.audioUrl || '',
+              isHls: Boolean(it.isHls),
+              hlsManifest: it.manifestText || '',
+              fileSize: it.size || 0,
               fileName: it.fileName,
               category: it.kind === 'audio' ? 'Music' : 'Video',
               referer: it.referer || location.href,
               cookieUrl: location.href,
               description: `Captured from ${location.hostname}`,
-              startImmediately: true,
-            });
-          });
-          body.appendChild(btn);
-        }
-      } else {
-        body.innerHTML = `<div class="status-box">Stream uses encrypted/blob playback. Click <strong>Open in Add URL</strong> below to inspect page.</div>`;
+            },
+            it.id
+          );
+        });
+        panelBodyEl.appendChild(btn);
       }
-
-      panel.appendChild(body);
-
-      const ftr = document.createElement('div');
-      ftr.className = 'panel-ftr';
-      const addUrlBtn = document.createElement('button');
-      addUrlBtn.type = 'button';
-      addUrlBtn.className = 'link-btn';
-      addUrlBtn.textContent = 'Open in NGUN-X Add URL →';
-      addUrlBtn.addEventListener('click', async () => {
-        const resp = await ext.runtime.sendMessage({
-          type: 'NGUNX_OPEN_WINDOW',
-          mode: 'add-url',
-          param: location.href,
-        }).catch(() => null);
-        if (!resp?.ok) {
-          showToast('Start NGUN-X Desktop first (127.0.0.1:45890)', true);
-        } else {
-          dropdownOpen = false;
-          render();
-        }
-      });
-
-      const refreshBtn = document.createElement('button');
-      refreshBtn.type = 'button';
-      refreshBtn.className = 'link-btn';
-      refreshBtn.textContent = 'Refresh';
-      refreshBtn.addEventListener('click', () => {
-        probedResult = null;
-        scanDomMedia();
-        if (isVideoPage()) triggerProbeIfNeeded();
-        else render();
-      });
-
-      ftr.appendChild(addUrlBtn);
-      ftr.appendChild(refreshBtn);
-      panel.appendChild(ftr);
-      rootEl.appendChild(panel);
+      return;
     }
 
-    // 3. Feedback Toast
-    if (toastText) {
-      const toast = document.createElement('div');
-      toast.className = `toast ${toastIsError ? 'err' : ''}`;
-      toast.textContent = toastText;
-      rootEl.appendChild(toast);
+    const box = document.createElement('div');
+    if (probeLoading) {
+      box.className = 'status-box';
+      box.textContent = 'Detecting video & audio qualities via NGUN-X...';
+    } else if (probeError) {
+      box.className = 'status-box err';
+      box.textContent = probeError;
+    } else {
+      box.className = 'status-box';
+      box.innerHTML = 'Stream uses encrypted/blob playback. Click <strong>Open in NGUN-X Add URL</strong> below or <strong>Refresh</strong>.';
     }
+    panelBodyEl.appendChild(box);
+  }
+
+  function render() {
+    if (!shouldShowBar()) {
+      if (hostEl) {
+        hostEl.remove();
+        hostEl = null;
+        pillEl = null;
+        panelEl = null;
+      }
+      return;
+    }
+
+    ensureShadowHost();
+    updatePosition();
+
+    const items = getCombinedMedia();
+    const formats = probedResult?.url === location.href ? probedResult?.media?.formats || [] : [];
+    const hasAudioOnly =
+      !isVideoPage() &&
+      formats.length === 0 &&
+      items.length > 0 &&
+      items.every((i) => i.kind === 'audio');
+
+    const pillLabel = hasAudioOnly ? 'Download this audio' : 'Download this video';
+    const topVideoFmt = formats.find((f) => f.hasVideo);
+    const topItem = items[0];
+    const countLabel =
+      formats.length > 0
+        ? topVideoFmt?.quality
+          ? `${topVideoFmt.quality} • ${formats.length}`
+          : `${formats.length}`
+        : items.length > 0
+        ? topItem?.quality
+          ? `${topItem.quality} • ${items.length}`
+          : `${items.length}`
+        : probeLoading
+        ? '...'
+        : isVideoPage()
+        ? 'HD'
+        : 'Media';
+
+    const nextPillKey = `${pillLabel}|${countLabel}|${hasAudioOnly}|${dropdownOpen}`;
+    if (nextPillKey !== lastPillKey) {
+      lastPillKey = nextPillKey;
+      pillLabelEl.textContent = pillLabel;
+      pillBadgeEl.textContent = countLabel;
+      pillBadgeEl.className = `badge ${hasAudioOnly ? 'audio' : ''}`;
+      toggleBtnEl.textContent = dropdownOpen ? '▴' : '▾';
+    }
+
+    // Toggle panel visibility without re-triggering entrance animation on data updates
+    if (dropdownOpen !== lastDropdownOpen) {
+      lastDropdownOpen = dropdownOpen;
+      if (dropdownOpen) {
+        panelEl.style.display = '';
+        panelEl.classList.remove('panel-open');
+        void panelEl.offsetWidth;
+        panelEl.classList.add('panel-open');
+      } else {
+        panelEl.style.display = 'none';
+        panelEl.classList.remove('panel-open');
+      }
+    }
+
+    if (dropdownOpen) {
+      const subText = formats.length > 0
+        ? `${probedResult?.media?.platform || 'Video'} • ${formats.length}`
+        : isVideoPage()
+        ? 'Video Page'
+        : `${items.length} stream(s)`;
+
+      const nextPanelKey = JSON.stringify({
+        subText,
+        probeLoading,
+        probeError,
+        sendingFormatId,
+        f: formats.map((x) => `${x.id}:${x.fileSize}:${x.audioSize}`),
+        i: items.map((x) => `${x.url}:${x.size}`),
+      });
+
+      if (nextPanelKey !== lastPanelKey) {
+        lastPanelKey = nextPanelKey;
+        panelSubEl.textContent = subText;
+        renderPanelBody(formats, items);
+      }
+    }
+
+    const nextToastKey = `${toastText}|${toastIsError}`;
+    if (nextToastKey !== lastToastKey) {
+      lastToastKey = nextToastKey;
+      if (toastText) {
+        toastEl.textContent = toastText;
+        toastEl.className = `toast ${toastIsError ? 'err' : ''}`;
+        toastEl.style.display = '';
+      } else {
+        toastEl.style.display = 'none';
+      }
+    }
+
+    // Pre-probe in background so opening popup immediately shows detected resolutions
+    scheduleAutoProbe();
+  }
+
+  function resetPageState() {
+    lastPageUrl = location.href;
+    dismissedForPage = false;
+    dropdownOpen = false;
+    probedResult = null;
+    probeError = '';
+    probeLoading = false;
+    probePromise = null;
+    autoProbeScheduledForUrl = '';
+    networkMedia = [];
+    lastSentDomKey = '';
+    lastPanelKey = '';
+    sendingFormatId = '';
   }
 
   // Load user preference for floating bar
@@ -640,43 +1142,74 @@
       render();
     } else if (msg?.type === 'NGUNX_URL_CHANGED') {
       if (location.href !== lastPageUrl) {
-        lastPageUrl = location.href;
-        dismissedForPage = false;
-        dropdownOpen = false;
-        probedResult = null;
-        probeError = '';
-        networkMedia = [];
+        resetPageState();
+        render();
         setTimeout(() => {
           scanDomMedia();
           render();
-        }, 500);
+        }, 400);
       }
     }
   });
 
-  // Watch SPA navigation & dynamically added <video>/<audio> players
+  function nodeContainsMedia(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName;
+    if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE' || tag === 'IFRAME') return true;
+    return Boolean(node.querySelector && node.querySelector('video, audio, source'));
+  }
+
+  // Watch SPA navigation & newly added <video>/<audio> elements ONLY (never fire on player clock ticks!)
   let scanTimer = null;
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver((mutations) => {
+    let urlChanged = false;
     if (location.href !== lastPageUrl) {
-      lastPageUrl = location.href;
-      dismissedForPage = false;
-      dropdownOpen = false;
-      probedResult = null;
-      probeError = '';
-      networkMedia = [];
+      resetPageState();
+      urlChanged = true;
     }
+
+    let mediaDomChanged = urlChanged;
+    if (!mediaDomChanged) {
+      for (const m of mutations) {
+        if (hostEl && (m.target === hostEl || hostEl.contains(m.target))) continue;
+        if (m.type === 'childList') {
+          for (const n of m.addedNodes) {
+            if (nodeContainsMedia(n)) {
+              mediaDomChanged = true;
+              break;
+            }
+          }
+          if (!mediaDomChanged) {
+            for (const n of m.removedNodes) {
+              if (nodeContainsMedia(n)) {
+                mediaDomChanged = true;
+                break;
+              }
+            }
+          }
+        }
+        if (mediaDomChanged) break;
+      }
+    }
+
+    if (!mediaDomChanged) return;
+
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
       scanDomMedia();
       render();
-    }, 450);
+    }, 350);
   });
 
   observer.observe(document.documentElement, { childList: true, subtree: true });
-  window.addEventListener('scroll', () => hostEl && render(), { passive: true });
-  window.addEventListener('resize', () => hostEl && render(), { passive: true });
-  document.addEventListener('play', () => {
-    scanDomMedia();
-    render();
-  }, true);
+  window.addEventListener('scroll', schedulePositionUpdate, { passive: true });
+  window.addEventListener('resize', schedulePositionUpdate, { passive: true });
+  document.addEventListener(
+    'play',
+    () => {
+      scanDomMedia();
+      render();
+    },
+    true
+  );
 })();

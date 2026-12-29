@@ -177,6 +177,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
         url: targetUrl,
         audioUrl: selectedMediaFormat?.audioUrl || undefined,
         audioSize: selectedMediaFormat?.audioSize || undefined,
+        fileSize: selectedMediaFormat?.fileSize || undefined,
         fileName: fileName.trim() || selectedMediaFormat?.suggestedName || undefined,
         saveDir: saveDir.trim() || undefined,
         category: category || selectedMediaFormat?.category || undefined,
@@ -187,6 +188,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
         userAgent: effectiveUA,
         referer: effectiveReferer,
         startImmediately,
+        isHls: probeInfo?.media?.extractor === 'hls-m3u8',
       });
       onClose();
     } catch (err: any) {
@@ -344,29 +346,39 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
 
           {/* Direct File Probe Metadata Banner */}
           {probeInfo && !probeInfo.isMediaPage && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2BA1B9]/40 bg-[#2BA1B9]/8 px-3.5 py-2.5 text-[11px] text-[#094154]">
-              <div className="flex items-center gap-3">
-                <span>
-                  Size:{' '}
-                  <strong className="tabular-nums">
-                    {probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : 'Unknown'}
-                  </strong>
-                </span>
-                <span>
-                  Category: <strong>{probeInfo.category}</strong>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2BA1B9]/40 bg-[#2BA1B9]/8 px-3.5 py-2.5 text-[11px] text-[#094154]">
+                <div className="flex items-center gap-3">
+                  <span>
+                    Size:{' '}
+                    <strong className="tabular-nums">
+                      {probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : 'Unknown'}
+                    </strong>
+                  </span>
+                  <span>
+                    Category: <strong>{probeInfo.category}</strong>
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 font-semibold">
+                  {probeInfo.resumeCapable ? (
+                    <>
+                      <ShieldCheck size={13} className="text-[#2BA1B9]" /> Multi-thread Ready
+                    </>
+                  ) : (
+                    <>
+                      <ShieldAlert size={13} className="text-[#C5B095]" /> Single Stream
+                    </>
+                  )}
                 </span>
               </div>
-              <span className="inline-flex items-center gap-1 font-semibold">
-                {probeInfo.resumeCapable ? (
-                  <>
-                    <ShieldCheck size={13} className="text-[#2BA1B9]" /> Multi-thread Ready
-                  </>
-                ) : (
-                  <>
-                    <ShieldAlert size={13} className="text-[#C5B095]" /> Single Stream
-                  </>
-                )}
-              </span>
+              {probeInfo.contentType?.toLowerCase().includes('text/html') && (
+                <div className="rounded-xl border border-[#C5B095]/60 bg-[#C5B095]/15 px-3.5 py-2 text-[11px] leading-relaxed text-[#094154]">
+                  This page loads its video dynamically via browser scripts / embedded player. Open
+                  this URL in Chrome or Firefox and play the video — the{' '}
+                  <strong>NGUN-X browser extension</strong> will capture the HLS/MP4 stream and its
+                  resolutions automatically.
+                </div>
+              )}
             </div>
           )}
 

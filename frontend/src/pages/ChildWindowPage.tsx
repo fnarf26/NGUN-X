@@ -105,18 +105,7 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             }
             break;
           }
-          case 'complete':
-      if (!download) return null;
-      return (
-        <DownloadCompleteModal
-          download={download}
-          onOpenFile={(id) => api.downloads.openFile(id)}
-          onOpenFolder={(id) => api.downloads.openFolder(id)}
-          onClose={closeSelf}
-        />
-      );
-
-    case 'delete-confirm': {
+          case 'delete-confirm': {
             const ids = config.param.split(',').filter(Boolean);
             setDeleteIds(ids);
             if (ids.length === 1) {

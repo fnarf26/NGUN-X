@@ -29,8 +29,8 @@ function renderMedia(items, tabUrl) {
     const info = document.createElement('div');
     info.className = 'media-info';
     info.innerHTML = `
-      <div class="media-name" title="${item.fileName || item.label}">${item.fileName || item.label}</div>
-      <div class="media-sub">${(item.ext || item.container || 'media').toUpperCase()} • ${formatBytes(item.size || (item.fileSize || 0) + (item.audioSize || 0))}</div>
+      <div class="media-name" title="${item.fileName || item.label}">${item.quality ? `[${item.quality}] ` : ''}${item.label || item.fileName}</div>
+      <div class="media-sub">${(item.ext || item.container || 'media').toUpperCase()} • ${item.durationText || formatBytes(item.size || (item.fileSize || 0) + (item.audioSize || 0))}</div>
     `;
 
     const btn = document.createElement('button');
@@ -45,11 +45,16 @@ function renderMedia(items, tabUrl) {
             url: item.url,
             audioUrl: item.audioUrl || '',
             audioSize: item.audioSize || 0,
+            isHls: Boolean(item.isHls),
+            hlsManifest: item.manifestText || '',
+            fileSize: item.fileSize || item.size || 0,
             fileName: item.fileName || item.suggestedName || '',
             category: item.kind === 'audio' || item.hasVideo === false ? 'Music' : 'Video',
+            userAgent: item.userAgent || navigator.userAgent,
             referer: item.referer || tabUrl || '',
             cookieUrl: tabUrl || item.url,
             startImmediately: true,
+            openWindow: true,
           },
         },
         (resp) => {
@@ -82,6 +87,25 @@ document.addEventListener('DOMContentLoaded', () => {
     const tabId = activeTab?.id ?? -1;
     const tabUrl = activeTab?.url || '';
 
+    const inspectTab = (silent = false) => {
+      if (!tabUrl || !/^https?:\/\//i.test(tabUrl)) return;
+      if (!silent) showStatus('Detecting video & audio resolutions...');
+      ext.runtime.sendMessage({ type: 'NGUNX_PROBE_PAGE', url: tabUrl, referer: tabUrl }, (resp) => {
+        if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
+          showStatus(`${resp.result.media.formats.length} resolution(s) ready: ${resp.result.media.title}`);
+          renderMedia(
+            resp.result.media.formats.map((f) => ({
+              ...f,
+              fileName: f.label,
+            })),
+            tabUrl
+          );
+        } else if (!silent) {
+          showStatus(resp?.error || 'No downloadable video detected on this page.', true);
+        }
+      });
+    };
+
     ext.runtime.sendMessage({ type: 'NGUNX_GET_TAB_MEDIA', tabId }, (resp) => {
       const badge = document.getElementById('bridgeBadge');
       const text = document.getElementById('bridgeText');
@@ -92,27 +116,16 @@ document.addEventListener('DOMContentLoaded', () => {
         badge.className = 'bridge-badge offline';
         text.textContent = 'Desktop Offline';
       }
-      renderMedia(resp?.items || [], tabUrl);
+      const items = resp?.items || [];
+      renderMedia(items, tabUrl);
+
+      // Auto-detect resolutions immediately on popup open for video pages or when empty
+      if (resp?.bridgeOnline && tabUrl && (/youtube\.com\/|youtu\.be\/|vimeo\.com\/|tiktok\.com\/|dailymotion\.com\/|soundcloud\.com\/|instagram\.com\/|facebook\.com\/|fb\.watch\/|x\.com\/|twitter\.com\/|twitch\.tv\/|bilibili\.com\//i.test(tabUrl) || items.length === 0)) {
+        inspectTab(items.length > 0);
+      }
     });
 
-    document.getElementById('btnInspectPage').addEventListener('click', () => {
-      if (!tabUrl) return;
-      showStatus('Inspecting page with NGUN-X...');
-      ext.runtime.sendMessage({ type: 'NGUNX_PROBE_PAGE', url: tabUrl, referer: tabUrl }, (resp) => {
-        if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
-          showStatus(`Found ${resp.result.media.formats.length} stream(s): ${resp.result.media.title}`);
-          renderMedia(
-            resp.result.media.formats.map((f) => ({
-              ...f,
-              fileName: f.label,
-            })),
-            tabUrl
-          );
-        } else {
-          showStatus(resp?.error || 'No downloadable video detected on this page.', true);
-        }
-      });
-    });
+    document.getElementById('btnInspectPage').addEventListener('click', () => inspectTab(false));
 
     document.getElementById('btnSendUrl').addEventListener('click', () => {
       const raw = document.getElementById('quickUrl').value.trim();

@@ -83,6 +83,7 @@ export interface AddDownloadRequest {
   url: string;
   audioUrl?: string;
   audioSize?: number;
+  fileSize?: number;
   fileName?: string;
   saveDir?: string;
   category?: string;
@@ -95,6 +96,8 @@ export interface AddDownloadRequest {
   userAgent?: string;
   referer?: string;
   startImmediately: boolean;
+  openWindow?: boolean;
+  isHls?: boolean;
   completionAction?: CompletionAction;
 }
 

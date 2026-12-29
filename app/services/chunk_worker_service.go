@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,10 +49,42 @@ func (c *LiveChunk) Downloaded() int64 {
 
 // TotalBytes returns the assigned byte span for this chunk (0 if unknown length).
 func (c *LiveChunk) TotalBytes() int64 {
-	if c.EndByte < 0 || c.EndByte < c.StartByte {
+	c.mu.RLock()
+	start := c.StartByte
+	end := c.EndByte
+	c.mu.RUnlock()
+	if end < 0 || end < start {
 		return 0
 	}
-	return (c.EndByte - c.StartByte) + 1
+	return (end - start) + 1
+}
+
+// AddHLSProgress atomically records HLS segment bytes, updated span estimate, and status text.
+func (c *LiveChunk) AddHLSProgress(addedBytes int64, estTotalBytes int64, info string) {
+	dl := c.downloaded.Add(addedBytes)
+	c.mu.Lock()
+	c.StartByte = 0
+	if estTotalBytes > 0 {
+		c.EndByte = estTotalBytes - 1
+	} else if dl > 0 {
+		c.EndByte = dl - 1
+	}
+	c.status = models.ChunkDownloading
+	c.info = info
+	c.mu.Unlock()
+}
+
+// CompleteHLS marks an HLS worker chunk completed cleanly.
+func (c *LiveChunk) CompleteHLS() {
+	dl := c.downloaded.Load()
+	c.mu.Lock()
+	c.StartByte = 0
+	if dl > 0 {
+		c.EndByte = dl - 1
+	}
+	c.status = models.ChunkCompleted
+	c.info = "Completed"
+	c.mu.Unlock()
 }
 
 // SetState atomically updates the chunk's status and display info text.
@@ -313,7 +346,7 @@ func applyRequestHeaders(req *http.Request, headers map[string]string, cookies, 
 		req.Header.Set("Referer", referer)
 	}
 	for k, v := range headers {
-		if k != "" && v != "" {
+		if k != "" && v != "" && !strings.HasPrefix(strings.ToUpper(k), "X-NGUNX-") {
 			req.Header.Set(k, v)
 		}
 	}

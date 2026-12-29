@@ -268,8 +268,14 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if req.StartImmediately && b.window != nil && b.settings != nil {
-			if cfg, err := b.settings.GetSettings(); err == nil && cfg.AutoOpenProgressModal {
+		if req.StartImmediately && b.window != nil {
+			shouldOpen := req.OpenWindow
+			if !shouldOpen && b.settings != nil {
+				if cfg, err := b.settings.GetSettings(); err == nil && cfg.AutoOpenProgressModal {
+					shouldOpen = true
+				}
+			}
+			if shouldOpen {
 				_ = b.window.OpenChildWindow("progress", dl.ID)
 			}
 		}

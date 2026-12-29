@@ -22,6 +22,11 @@ import (
 	"github.com/google/uuid"
 )
 
+type cachedProbe struct {
+	result    *models.ProbeResult
+	expiresAt time.Time
+}
+
 type activeTask struct {
 	download *models.Download
 	chunks   []*LiveChunk
@@ -53,6 +58,10 @@ type DownloadEngineService struct {
 
 	mu             sync.RWMutex
 	active         map[string]*activeTask
+	probeCacheMu   sync.RWMutex
+	probeCache     map[string]cachedProbe
+	hlsManifestMu  sync.RWMutex
+	hlsManifests   map[string]string
 	onTaskFinished func(downloadID, queueName string)
 	onQuitRequest  func()
 }
@@ -116,6 +125,8 @@ func NewDownloadEngineService(
 		httpClient:     httpClient,
 		probeClient:    probeClient,
 		active:         make(map[string]*activeTask),
+		probeCache:     make(map[string]cachedProbe),
+		hlsManifests:   make(map[string]string),
 	}
 }
 
@@ -150,6 +161,14 @@ func (e *DownloadEngineService) ProbeURL(
 		return nil, fmt.Errorf("URL is required")
 	}
 
+	// Return recently cached video/media page probe result immediately (avoids redundant lookups)
+	e.probeCacheMu.RLock()
+	if cached, ok := e.probeCache[rawURL]; ok && time.Now().Before(cached.expiresAt) {
+		e.probeCacheMu.RUnlock()
+		return cached.result, nil
+	}
+	e.probeCacheMu.RUnlock()
+
 	settings, _ := e.settingRepo.LoadAppSettings()
 	if userAgent == "" {
 		userAgent = settings.UserAgent
@@ -162,7 +181,7 @@ func (e *DownloadEngineService) ProbeURL(
 			return nil, fmt.Errorf("detect YouTube video: %w", err)
 		}
 		best := PickBestFormat(info)
-		return &models.ProbeResult{
+		out := &models.ProbeResult{
 			URL:           rawURL,
 			FinalURL:      best.URL,
 			FileName:      best.SuggestedName,
@@ -173,7 +192,21 @@ func (e *DownloadEngineService) ProbeURL(
 			StatusCode:    http.StatusOK,
 			IsMediaPage:   true,
 			Media:         info,
-		}, nil
+		}
+		e.probeCacheMu.Lock()
+		e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
+		e.probeCacheMu.Unlock()
+		return out, nil
+	}
+
+	// 1b. Direct HLS (.m3u8) playlist detection -> extract resolution variants
+	if IsHLSURL(rawURL) {
+		if out, hlsErr := e.mediaExtractor.ProbeHLS(ctx, rawURL, "", headers, cookies, userAgent, referer); hlsErr == nil && out != nil {
+			e.probeCacheMu.Lock()
+			e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
+			e.probeCacheMu.Unlock()
+			return out, nil
+		}
 	}
 
 	res, err := e.doHeadProbe(ctx, rawURL, headers, cookies, userAgent, referer)
@@ -187,12 +220,22 @@ func (e *DownloadEngineService) ProbeURL(
 		}
 	}
 
-	// 2. If the URL serves an HTML webpage (or known video platform), inspect for embedded video streams
+	// 2. If server responded with an HLS playlist MIME type, parse variants
+	if err == nil && res != nil && IsHLSContentType(res.ContentType) {
+		if out, hlsErr := e.mediaExtractor.ProbeHLS(ctx, rawURL, "", headers, cookies, userAgent, referer); hlsErr == nil && out != nil {
+			e.probeCacheMu.Lock()
+			e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
+			e.probeCacheMu.Unlock()
+			return out, nil
+		}
+	}
+
+	// 3. If the URL serves an HTML webpage (or known video platform), inspect for embedded video streams
 	isHTML := err == nil && res != nil && strings.Contains(strings.ToLower(res.ContentType), "text/html")
 	if isHTML || isKnownVideoPlatform(rawURL) {
 		if info, mediaErr := e.mediaExtractor.ExtractFromHTML(ctx, rawURL, cookies, userAgent, referer); mediaErr == nil && info != nil && len(info.Formats) > 0 {
 			best := PickBestFormat(info)
-			return &models.ProbeResult{
+			out := &models.ProbeResult{
 				URL:           rawURL,
 				FinalURL:      best.URL,
 				FileName:      best.SuggestedName,
@@ -203,7 +246,11 @@ func (e *DownloadEngineService) ProbeURL(
 				StatusCode:    http.StatusOK,
 				IsMediaPage:   true,
 				Media:         info,
-			}, nil
+			}
+			e.probeCacheMu.Lock()
+			e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
+			e.probeCacheMu.Unlock()
+			return out, nil
 		}
 	}
 
@@ -264,7 +311,7 @@ func (e *DownloadEngineService) doRangeProbe(
 		return nil, err
 	}
 	applyRequestHeaders(req, headers, cookies, userAgent, referer)
-	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("Range", "bytes=0-15")
 
 	resp, err := e.probeClient.Do(req)
 	if err != nil {
@@ -274,6 +321,13 @@ func (e *DownloadEngineService) doRangeProbe(
 
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("GET probe returned HTTP %d", resp.StatusCode)
+	}
+
+	// Sniff first few bytes so obfuscated HLS playlists (non-.m3u8 URL + text/plain) are detected
+	headBuf, _ := io.ReadAll(io.LimitReader(resp.Body, 32))
+	contentType := resp.Header.Get("Content-Type")
+	if strings.HasPrefix(strings.TrimSpace(string(headBuf)), "#EXTM3U") {
+		contentType = "application/vnd.apple.mpegurl"
 	}
 
 	finalURL := resp.Request.URL.String()
@@ -296,7 +350,7 @@ func (e *DownloadEngineService) doRangeProbe(
 		FinalURL:      finalURL,
 		FileName:      utils.ExtractFileName(finalURL, resp.Header.Get("Content-Disposition")),
 		FileSize:      fileSize,
-		ContentType:   resp.Header.Get("Content-Type"),
+		ContentType:   contentType,
 		ResumeCapable: resumeCapable,
 		StatusCode:    resp.StatusCode,
 	}, nil
@@ -334,47 +388,58 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		ua = settings.UserAgent
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
-
 	fileName := strings.TrimSpace(req.FileName)
 	finalURL := req.URL
 	audioURL := strings.TrimSpace(req.AudioURL)
 	audioSize := req.AudioSize
 	referer := strings.TrimSpace(req.Referer)
-	var totalSize int64
-	resumeCapable := false
+	totalSize := req.FileSize
+	resumeCapable := totalSize > 0
 
-	if probeErr == nil && probe != nil {
-		if probe.IsMediaPage && probe.Media != nil {
-			// User submitted a video page URL directly without pre-selecting a format
-			if best := PickBestFormat(probe.Media); best != nil {
-				finalURL = best.URL
-				audioURL = best.AudioURL
-				audioSize = best.AudioSize
-				totalSize = best.FileSize
-				resumeCapable = true
+	// Skip redundant synchronous HEAD/Range probe when caller already provides pre-probed stream metadata
+	_, isYTPage := e.mediaExtractor.IsYouTubeURL(req.URL)
+	isHLSReq := req.IsHLS || req.HLSManifest != "" || IsHLSURL(req.URL)
+	needsSyncProbe := (!req.OpenWindow && !isHLSReq && totalSize <= 0) || fileName == "" || isYTPage || isKnownVideoPlatform(req.URL)
+	if needsSyncProbe {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
+		cancel()
+
+		if probeErr == nil && probe != nil {
+			if probe.IsMediaPage && probe.Media != nil {
+				if probe.Media.Extractor == "hls-m3u8" {
+					isHLSReq = true
+				}
+				// User submitted a video page URL directly without pre-selecting a format
+				if best := PickBestFormat(probe.Media); best != nil {
+					finalURL = best.URL
+					audioURL = best.AudioURL
+					audioSize = best.AudioSize
+					totalSize = best.FileSize
+					resumeCapable = true
+					if fileName == "" {
+						fileName = best.SuggestedName
+					}
+					if req.UserAgent == "" && best.UserAgent != "" {
+						ua = best.UserAgent
+					}
+					if referer == "" && best.Referer != "" {
+						referer = best.Referer
+					}
+					if strings.TrimSpace(req.Category) == "" && best.Category != "" {
+						req.Category = best.Category
+					}
+				}
+			} else {
+				if IsHLSContentType(probe.ContentType) || IsHLSURL(probe.FinalURL) {
+					isHLSReq = true
+				}
+				finalURL = probe.FinalURL
+				totalSize = probe.FileSize
+				resumeCapable = probe.ResumeCapable
 				if fileName == "" {
-					fileName = best.SuggestedName
+					fileName = probe.FileName
 				}
-				if req.UserAgent == "" && best.UserAgent != "" {
-					ua = best.UserAgent
-				}
-				if referer == "" && best.Referer != "" {
-					referer = best.Referer
-				}
-				if strings.TrimSpace(req.Category) == "" && best.Category != "" {
-					req.Category = best.Category
-				}
-			}
-		} else {
-			finalURL = probe.FinalURL
-			totalSize = probe.FileSize
-			resumeCapable = probe.ResumeCapable
-			if fileName == "" {
-				fileName = probe.FileName
 			}
 		}
 	}
@@ -426,6 +491,14 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		compAction = *req.CompletionAction
 	}
 
+	headersCopy := make(map[string]string, len(req.Headers)+1)
+	for k, v := range req.Headers {
+		headersCopy[k] = v
+	}
+	if isHLSReq {
+		headersCopy["X-NGUNX-HLS"] = "1"
+	}
+
 	now := time.Now().UTC()
 	dl := &models.Download{
 		ID:               uuid.NewString(),
@@ -447,7 +520,7 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		TransferRate:     0,
 		TimeLeftSec:      -1,
 		Description:      req.Description,
-		Headers:          req.Headers,
+		Headers:          headersCopy,
 		Cookies:          req.Cookies,
 		UserAgent:        ua,
 		Referer:          referer,
@@ -459,6 +532,12 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 
 	if err := e.downloadRepo.Create(dl); err != nil {
 		return nil, err
+	}
+
+	if strings.TrimSpace(req.HLSManifest) != "" {
+		e.hlsManifestMu.Lock()
+		e.hlsManifests[dl.ID] = req.HLSManifest
+		e.hlsManifestMu.Unlock()
 	}
 
 	if dl.SpeedLimitBPS > 0 {
@@ -546,7 +625,14 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 
 	settings, _ := e.settingRepo.LoadAppSettings()
 
+	// HLS (.m3u8 or flagged/obfuscated #EXTM3U) streaming downloads use dedicated multi-threaded segment worker
+	if IsHLSURL(dl.URL) || dl.Headers["X-NGUNX-HLS"] == "1" {
+		e.runHLSDownload(ctx, task, dl.URL)
+		return
+	}
+
 	// Step 1: Probe if we don't yet know file size or resume capability
+	var probedCT string
 	if dl.TotalSize <= 0 {
 		probeCtx, cancelProbe := context.WithTimeout(ctx, 20*time.Second)
 		probe, err := e.ProbeURL(probeCtx, dl.URL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
@@ -554,6 +640,10 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 		if err == nil && probe != nil {
 			if probe.FinalURL != "" {
 				dl.FinalURL = probe.FinalURL
+			}
+			probedCT = probe.ContentType
+			if probe.IsMediaPage && probe.Media != nil && probe.Media.Extractor == "hls-m3u8" {
+				probedCT = "application/vnd.apple.mpegurl"
 			}
 			dl.TotalSize = probe.FileSize
 			dl.ResumeCapable = probe.ResumeCapable
@@ -564,6 +654,10 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 	targetURL := dl.FinalURL
 	if targetURL == "" {
 		targetURL = dl.URL
+	}
+	if IsHLSURL(targetURL) || IsHLSContentType(probedCT) {
+		e.runHLSDownload(ctx, task, targetURL)
+		return
 	}
 
 	// Step 2: Load existing chunks for resume, or split fresh chunks
@@ -1009,6 +1103,7 @@ func (e *DownloadEngineService) failTask(dl *models.Download, err error) {
 	dl.TimeLeftSec = -1
 	dl.ErrorMessage = err.Error()
 	_ = e.downloadRepo.Update(dl)
+	e.emitProgressSnapshot(dl, nil)
 	e.events.Emit("download:updated", dl)
 }
 

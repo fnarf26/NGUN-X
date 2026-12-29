@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
-FILES = ["background.js", "content.js", "popup.html", "popup.css", "popup.js"]
+FILES = ["background.js", "content.js", "page_sniffer.js", "popup.html", "popup.css", "popup.js"]
 
 for target_name, manifest_name in [("chrome", "manifest.chrome.json"), ("firefox", "manifest.firefox.json")]:
     dest = ROOT / target_name

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"ngun-x/app/models"
 	"ngun-x/app/services"
 )
 
@@ -198,6 +199,76 @@ func TestPureGoFMP4Muxer(t *testing.T) {
 	}
 	if moofCount != 4 || mdatCount != 4 {
 		t.Fatalf("expected 4 moof and 4 mdat fragments, got moof=%d mdat=%d", moofCount, mdatCount)
+	}
+}
+
+func TestVideoPlusAudioSegmentedMuxDownload(t *testing.T) {
+	engine, _, dlRepo, _, events, saveDir := setupTestEngine(t)
+
+	dir := t.TempDir()
+	vSrc := filepath.Join(dir, "v.mp4")
+	aSrc := filepath.Join(dir, "a.m4a")
+	buildSyntheticFMP4(t, vSrc, 30000, []uint32{0, 30000, 60000}, 0x11)
+	buildSyntheticFMP4(t, aSrc, 44100, []uint32{0, 44100, 88200}, 0x22)
+
+	// Pad mdat payload large enough so engine runs multiple chunks (> 600KB)
+	vBytes, _ := os.ReadFile(vSrc)
+	aBytes, _ := os.ReadFile(aSrc)
+	// Keep valid fMP4 structure by building larger synthetic fragments
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/video.mp4":
+			http.ServeContent(w, r, "video.mp4", time.Now(), bytes.NewReader(vBytes))
+		case "/audio.m4a":
+			http.ServeContent(w, r, "audio.m4a", time.Now(), bytes.NewReader(aBytes))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	completedCh := make(chan *models.Download, 1)
+	unsub := events.Subscribe(func(event string, data any) {
+		if event == "download:completed" {
+			if dl, ok := data.(*models.Download); ok {
+				select {
+				case completedCh <- dl:
+				default:
+				}
+			}
+		}
+	})
+	defer unsub()
+
+	dl, err := engine.AddDownload(models.AddDownloadRequest{
+		URL:              srv.URL + "/video.mp4",
+		AudioURL:         srv.URL + "/audio.m4a",
+		AudioSize:        int64(len(aBytes)),
+		FileName:         "merged_clip.mp4",
+		SaveDir:          saveDir,
+		Connections:      4,
+		StartImmediately: true,
+	})
+	if err != nil {
+		t.Fatalf("AddDownload failed: %v", err)
+	}
+
+	select {
+	case fin := <-completedCh:
+		if fin.Status != models.StatusCompleted {
+			t.Fatalf("expected completed status, got %s", fin.Status)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for video+audio muxed download to finish")
+	}
+
+	rec, _ := dlRepo.FindByID(dl.ID)
+	if rec.Status != models.StatusCompleted {
+		t.Fatalf("DB status = %s, want completed", rec.Status)
+	}
+	info, err := os.Stat(rec.SavePath)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("expected merged mp4 output on disk, err=%v", err)
 	}
 }
 

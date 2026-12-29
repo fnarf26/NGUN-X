@@ -717,7 +717,7 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 	}
 
 	if dl.AudioURL != "" {
-		if err := e.finalizeWithAudioMux(ctx, dl, targetFile, chunkSnaps); err != nil {
+		if err := e.finalizeWithAudioMux(ctx, task, targetFile, chunkSnaps); err != nil {
 			_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
 			if ctx.Err() != nil {
 				dl.Status = models.StatusPaused
@@ -1034,12 +1034,28 @@ func (e *DownloadEngineService) executeCompletionActions(dl *models.Download) {
 	}
 }
 
+func (e *DownloadEngineService) updateAndEmitStatus(
+	task *activeTask,
+	statusText string,
+	transferRate, timeLeftSec int64,
+	chunkSnaps []models.ChunkProgress,
+) {
+	task.mu.Lock()
+	task.download.StatusText = statusText
+	task.download.TransferRate = transferRate
+	task.download.TimeLeftSec = timeLeftSec
+	dlCopy := *task.download
+	task.mu.Unlock()
+	e.emitProgressSnapshot(&dlCopy, chunkSnaps)
+}
+
 func (e *DownloadEngineService) finalizeWithAudioMux(
 	ctx context.Context,
-	dl *models.Download,
+	task *activeTask,
 	targetFile *TargetFile,
 	chunkSnaps []models.ChunkProgress,
 ) error {
+	dl := task.download
 	videoTempPath := targetFile.TempPath
 	if err := targetFile.Close(); err != nil {
 		return fmt.Errorf("close video temp file: %w", err)
@@ -1048,16 +1064,14 @@ func (e *DownloadEngineService) finalizeWithAudioMux(
 	audioTempPath := dl.SavePath + ".audio.m4a"
 	muxedTempPath := dl.SavePath + ".muxed.mp4"
 
-	dl.StatusText = "Downloading audio track..."
-	e.emitProgressSnapshot(dl, chunkSnaps)
+	e.updateAndEmitStatus(task, "Downloading audio track...", 0, -1, chunkSnaps)
 
-	if err := e.downloadAudioTrack(ctx, dl, audioTempPath); err != nil {
+	if err := e.downloadAudioTrack(ctx, task, audioTempPath, chunkSnaps); err != nil {
 		_ = os.Remove(audioTempPath)
 		return fmt.Errorf("download audio track: %w", err)
 	}
 
-	dl.StatusText = "Merging video & audio..."
-	e.emitProgressSnapshot(dl, chunkSnaps)
+	e.updateAndEmitStatus(task, "Merging video & audio...", 0, -1, chunkSnaps)
 
 	if err := e.mp4Muxer.Mux(videoTempPath, audioTempPath, muxedTempPath); err != nil {
 		_ = os.Remove(audioTempPath)
@@ -1076,13 +1090,51 @@ func (e *DownloadEngineService) finalizeWithAudioMux(
 	}
 
 	if info, err := os.Stat(dl.SavePath); err == nil {
+		task.mu.Lock()
 		dl.TotalSize = info.Size()
+		task.mu.Unlock()
 	}
 	return nil
 }
 
-func (e *DownloadEngineService) downloadAudioTrack(ctx context.Context, dl *models.Download, destPath string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.AudioURL, nil)
+func (e *DownloadEngineService) downloadAudioTrack(
+	ctx context.Context,
+	task *activeTask,
+	destPath string,
+	videoChunks []models.ChunkProgress,
+) error {
+	dl := task.download
+	audioSize := dl.AudioSize
+	resumeCapable := audioSize > 0
+	if audioSize <= 0 {
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
+		probe, err := e.doRangeProbe(probeCtx, dl.AudioURL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
+		cancelProbe()
+		if err == nil && probe != nil && probe.FileSize > 0 {
+			audioSize = probe.FileSize
+			resumeCapable = probe.ResumeCapable
+		}
+	}
+
+	// Fast multi-threaded HTTP Range download for the audio track (prevents GoogleVideo throttling/stalls)
+	if resumeCapable && audioSize > 0 {
+		err := e.downloadAudioSegmented(ctx, task, destPath, audioSize, videoChunks)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !errors.Is(err, ErrRangeNotSupported) {
+			return err
+		}
+	}
+
+	// Single-stream fallback with read-stall watchdog
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dl.AudioURL, nil)
 	if err != nil {
 		return err
 	}
@@ -1104,19 +1156,45 @@ func (e *DownloadEngineService) downloadAudioTrack(ctx context.Context, dl *mode
 	}
 	defer out.Close()
 
+	var written int64
+	lastTick := time.Now()
+	var lastBytes int64
 	buf := make([]byte, 32*1024)
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		capSize := e.speedLimiter.MaxReadSize(dl.ID, len(buf))
+		stallTimer := time.AfterFunc(30*time.Second, cancelReq)
 		n, rerr := resp.Body.Read(buf[:capSize])
+		stallTimer.Stop()
+
 		if n > 0 {
 			if err := e.speedLimiter.Wait(ctx, dl.ID, n); err != nil {
 				return err
 			}
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				return werr
+			}
+			written += int64(n)
+			if elapsed := time.Since(lastTick).Seconds(); elapsed >= 0.3 {
+				rate := int64(float64(written-lastBytes) / elapsed)
+				var statusText string
+				var eta int64 = -1
+				if audioSize > 0 {
+					pct := (float64(written) / float64(audioSize)) * 100
+					if pct > 100 {
+						pct = 100
+					}
+					statusText = fmt.Sprintf("Downloading audio track (%.0f%%)...", pct)
+					eta = utils.CalculateETA(audioSize, written, rate)
+				} else {
+					statusText = fmt.Sprintf("Downloading audio track (%s)...", utils.FormatBytes(written))
+				}
+				lastBytes = written
+				lastTick = time.Now()
+				e.updateAndEmitStatus(task, statusText, rate, eta, videoChunks)
 			}
 		}
 		if rerr == io.EOF {
@@ -1126,6 +1204,139 @@ func (e *DownloadEngineService) downloadAudioTrack(ctx context.Context, dl *mode
 			return rerr
 		}
 	}
+}
+
+func (e *DownloadEngineService) downloadAudioSegmented(
+	ctx context.Context,
+	task *activeTask,
+	destPath string,
+	audioSize int64,
+	videoChunks []models.ChunkProgress,
+) error {
+	dl := task.download
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(audioSize); err != nil {
+		_ = f.Close()
+		return err
+	}
+	target := &TargetFile{
+		file:      f,
+		FinalPath: destPath,
+		TempPath:  destPath,
+	}
+
+	numChunks := 4
+	if maxBySize := int(audioSize / (256 * 1024)); maxBySize < numChunks {
+		numChunks = maxBySize
+	}
+	if numChunks < 1 {
+		numChunks = 1
+	}
+
+	liveChunks := make([]*LiveChunk, numChunks)
+	partSize := audioSize / int64(numChunks)
+	for i := 0; i < numChunks; i++ {
+		start := int64(i) * partSize
+		end := start + partSize - 1
+		if i == numChunks-1 {
+			end = audioSize - 1
+		}
+		liveChunks[i] = NewLiveChunk(models.Chunk{
+			DownloadID: dl.ID,
+			Index:      i + 1,
+			StartByte:  start,
+			EndByte:    end,
+			Status:     models.ChunkPending,
+			Info:       "Pending",
+		})
+	}
+
+	settings, _ := e.settingRepo.LoadAppSettings()
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+
+	stopTicker := make(chan struct{})
+	tickerDone := make(chan struct{})
+	go func() {
+		defer close(tickerDone)
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		var lastBytes int64
+		lastTime := time.Now()
+		for {
+			select {
+			case <-stopTicker:
+				return
+			case now := <-ticker.C:
+				_, dlAudio := snapshotChunks(liveChunks)
+				elapsed := now.Sub(lastTime).Seconds()
+				var rate int64
+				if elapsed > 0 {
+					rate = int64(float64(dlAudio-lastBytes) / elapsed)
+					lastBytes = dlAudio
+					lastTime = now
+				}
+				pct := (float64(dlAudio) / float64(audioSize)) * 100
+				if pct > 100 {
+					pct = 100
+				}
+				eta := utils.CalculateETA(audioSize, dlAudio, rate)
+				statusText := fmt.Sprintf("Downloading audio track (%.0f%%)...", pct)
+				e.updateAndEmitStatus(task, statusText, rate, eta, videoChunks)
+			}
+		}
+	}()
+
+	errCh := make(chan error, numChunks)
+	var wg sync.WaitGroup
+	for _, lc := range liveChunks {
+		wg.Add(1)
+		go func(c *LiveChunk) {
+			defer wg.Done()
+			err := e.worker.Execute(workerCtx, ChunkWorkParams{
+				DownloadID:    dl.ID,
+				URL:           dl.AudioURL,
+				ResumeCapable: true,
+				Headers:       dl.Headers,
+				Cookies:       dl.Cookies,
+				UserAgent:     dl.UserAgent,
+				Referer:       dl.Referer,
+				Target:        target,
+				Chunk:         c,
+				MaxRetries:    settings.MaxRetries,
+				RetryDelay:    time.Duration(e.dlCfg.RetryDelaySeconds) * time.Second,
+				BufferSize:    e.dlCfg.BufferSizeBytes,
+				TotalChunks:   numChunks,
+			})
+			if err != nil {
+				errCh <- err
+				if !errors.Is(err, context.Canceled) {
+					cancelWorkers()
+				}
+			}
+		}(lc)
+	}
+
+	wg.Wait()
+	close(errCh)
+	close(stopTicker)
+	<-tickerDone
+
+	if err := target.Close(); err != nil {
+		return err
+	}
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StopDownload pauses an active download and waits until chunk progress is safely persisted.

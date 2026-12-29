@@ -17,6 +17,7 @@ import { SchedulerModal } from '../components/SchedulerModal';
 import { ProgressModal } from '../components/ProgressModal';
 import { DeleteConfirmModal } from '../components/DeleteConfirmModal';
 import { AboutModal } from '../components/AboutModal';
+import { DownloadCompleteModal } from '../components/DownloadCompleteModal';
 
 interface ChildWindowPageProps {
   config: ChildWindowConfig;
@@ -82,11 +83,12 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             setQueues(qs);
             break;
           }
-          case 'progress': {
+          case 'progress':
+          case 'complete': {
             const id = config.param;
             const [dl, snap] = await Promise.all([
               api.downloads.get(id),
-              api.downloads.getSnapshot(id),
+              config.mode === 'progress' ? api.downloads.getSnapshot(id) : Promise.resolve(null),
             ]);
             if (!mounted) return;
             if (!dl) {
@@ -95,11 +97,26 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             }
             setDownload(dl);
             setSnapshot(snap);
-            const pct = (snap?.progress ?? dl.progress ?? 0).toFixed(1);
-            api.child.setTitle(`${pct}% — ${dl.fileName} — NGUN-X`);
+            if (config.mode === 'progress') {
+              const pct = (snap?.progress ?? dl.progress ?? 0).toFixed(1);
+              api.child.setTitle(`${pct}% — ${dl.fileName} — NGUN-X`);
+            } else {
+              api.child.setTitle(`Download complete — ${dl.fileName}`);
+            }
             break;
           }
-          case 'delete-confirm': {
+          case 'complete':
+      if (!download) return null;
+      return (
+        <DownloadCompleteModal
+          download={download}
+          onOpenFile={(id) => api.downloads.openFile(id)}
+          onOpenFolder={(id) => api.downloads.openFolder(id)}
+          onClose={closeSelf}
+        />
+      );
+
+    case 'delete-confirm': {
             const ids = config.param.split(',').filter(Boolean);
             setDeleteIds(ids);
             if (ids.length === 1) {
@@ -126,6 +143,10 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
       unsubs.push(
         api.events.on<ProgressSnapshot>('download:progress', (snap) => {
           if (snap?.downloadId !== targetId) return;
+          if (snap.status === 'completed') {
+            closeSelf();
+            return;
+          }
           setSnapshot(snap);
           setDownload((prev) => {
             if (!prev) return prev;
@@ -159,8 +180,7 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
       unsubs.push(
         api.events.on<Download>('download:completed', (dl) => {
           if (dl?.id === targetId) {
-            setDownload(dl);
-            api.child.setTitle(`Complete — ${dl.fileName} — NGUN-X`);
+            closeSelf();
           }
         })
       );
@@ -274,6 +294,17 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
           onUpdateCompletionAction={(id, action: CompletionAction) =>
             api.downloads.setCompletionAction(id, action)
           }
+        />
+      );
+
+    case 'complete':
+      if (!download) return null;
+      return (
+        <DownloadCompleteModal
+          download={download}
+          onOpenFile={(id) => api.downloads.openFile(id)}
+          onOpenFolder={(id) => api.downloads.openFolder(id)}
+          onClose={closeSelf}
         />
       );
 

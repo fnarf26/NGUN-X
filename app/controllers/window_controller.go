@@ -47,8 +47,8 @@ func (c *WindowController) OpenChildWindow(mode, param string) error {
 	}
 
 	key := mode
-	if mode == "progress" && param != "" {
-		key = "progress:" + param
+	if (mode == "progress" || mode == "complete") && param != "" {
+		key = mode + ":" + param
 	}
 
 	c.mu.Lock()

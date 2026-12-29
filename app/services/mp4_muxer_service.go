@@ -2,11 +2,13 @@ package services
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // MP4MuxerService combines separate adaptive video + audio tracks into a single
@@ -47,8 +49,13 @@ func (m *MP4MuxerService) HasFFmpeg() bool {
 // Mux combines videoPath and audioPath into outputPath without re-encoding.
 func (m *MP4MuxerService) Mux(videoPath, audioPath, outputPath string) error {
 	if ffmpegPath := m.findFFmpeg(); ffmpegPath != "" {
-		cmd := exec.Command(
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+
+		cmd := exec.CommandContext(
+			ctx,
 			ffmpegPath,
+			"-nostdin",
 			"-y",
 			"-i", videoPath,
 			"-i", audioPath,
@@ -60,7 +67,6 @@ func (m *MP4MuxerService) Mux(videoPath, audioPath, outputPath string) error {
 		if out, err := cmd.CombinedOutput(); err == nil {
 			return nil
 		} else {
-			// Fall back to pure-Go muxer if ffmpeg errored on this input
 			_ = out
 		}
 	}

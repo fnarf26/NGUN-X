@@ -173,6 +173,15 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       );
     }
 
+    if (dl.status === 'assembling') {
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#2BA1B9]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#094154]">
+          <span className="h-1.5 w-1.5 animate-ping rounded-full bg-[#2BA1B9]" />
+          <span className="truncate max-w-[130px]">{dl.statusText || 'Finalizing...'}</span>
+        </span>
+      );
+    }
+
     const isPaused = dl.status === 'paused';
     const pct = Math.min(100, Math.max(0, dl.progress || 0));
 

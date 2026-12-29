@@ -194,8 +194,10 @@ export const MainPage: React.FC = () => {
         if (!dl?.id) return;
         setDownloads((prev) => prev.map((x) => (x.id === dl.id ? { ...x, ...dl } : x)));
         refreshMetadata();
-        if (dl.completionAction?.notify !== false) {
-          pushToast('success', 'Download Complete', dl.fileName);
+        if (dl.completionAction?.notify !== false && !dl.completionAction?.quitApp) {
+          api.window.openChild('complete', dl.id).catch(() => {
+            pushToast('success', 'Download Complete', dl.fileName);
+          });
         }
       })
     );

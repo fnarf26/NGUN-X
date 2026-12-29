@@ -193,7 +193,10 @@ func (w *ChunkWorkerService) downloadOnce(ctx context.Context, p ChunkWorkParams
 
 	chunk.SetState(models.ChunkConnecting, "Connecting...")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.URL, nil)
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.URL, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
@@ -262,7 +265,11 @@ func (w *ChunkWorkerService) downloadOnce(ctx context.Context, p ChunkWorkParams
 			}
 		}
 
+		// Abort & retry if a single network read stalls for >30s without data
+		stallTimer := time.AfterFunc(30*time.Second, cancelReq)
 		n, readErr := resp.Body.Read(buf[:readCap])
+		stallTimer.Stop()
+
 		if n > 0 {
 			if err := w.speedLimiter.Wait(ctx, p.DownloadID, n); err != nil {
 				return err

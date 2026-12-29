@@ -23,6 +23,28 @@
 
 ---
 
+## Screenshots
+
+<div align="center">
+  <img src="docs/screenshots/main-window.png" alt="NGUN-X Main Window" width="100%" />
+  <p><em>Main Window — Categories Tree, Vector Icon Toolbar, and Live Bridge Status</em></p>
+</div>
+
+| Add URL & Video Quality Detection | Live Multi-Thread Download Progress |
+| :---: | :---: |
+| <img src="docs/screenshots/add-url-video.png" alt="Add URL Video Detection" width="430" /> | <img src="docs/screenshots/download-progress.png" alt="Download Progress Segment Visualizer" width="430" /> |
+
+| Options — General & Video Engine | Options — File Types |
+| :---: | :---: |
+| <img src="docs/screenshots/options-general.png" alt="Options General" width="430" /> | <img src="docs/screenshots/options-filetypes.png" alt="Options File Types" width="430" /> |
+
+<div align="center">
+  <img src="docs/screenshots/scheduler.png" alt="Scheduler and Queue Manager" width="480" />
+  <p><em>Scheduler &amp; Queue Manager</em></p>
+</div>
+
+---
+
 ## Key Features
 
 - **Multi-Threaded Segmented Download Engine (Go):**

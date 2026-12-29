@@ -1,0 +1,1161 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"ngun-x/app/models"
+	"ngun-x/app/repositories"
+	"ngun-x/config"
+	"ngun-x/utils"
+
+	"github.com/google/uuid"
+)
+
+type activeTask struct {
+	download *models.Download
+	chunks   []*LiveChunk
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.RWMutex
+	speedBPS int64
+	etaSec   int64
+}
+
+// DownloadEngineService coordinates probing, multi-threaded downloading,
+// pause/resume persistence, rate limiting, and real-time UI progress events.
+type DownloadEngineService struct {
+	appCfg        config.AppConfig
+	dlCfg         config.DownloaderConfig
+	downloadRepo  *repositories.DownloadRepository
+	chunkRepo     *repositories.ChunkRepository
+	categoryRepo  *repositories.CategoryRepository
+	settingRepo   *repositories.SettingRepository
+	speedLimiter  *SpeedLimiterService
+	assembler     *FileAssemblerService
+	worker        *ChunkWorkerService
+	events        *EventBus
+	httpClient    *http.Client
+	probeClient   *http.Client
+
+	mu             sync.RWMutex
+	active         map[string]*activeTask
+	onTaskFinished func(downloadID, queueName string)
+	onQuitRequest  func()
+}
+
+// NewDownloadEngineService initializes the core multi-threaded download engine.
+func NewDownloadEngineService(
+	appCfg config.AppConfig,
+	dlCfg config.DownloaderConfig,
+	downloadRepo *repositories.DownloadRepository,
+	chunkRepo *repositories.ChunkRepository,
+	categoryRepo *repositories.CategoryRepository,
+	settingRepo *repositories.SettingRepository,
+	speedLimiter *SpeedLimiterService,
+	assembler *FileAssemblerService,
+	events *EventBus,
+) *DownloadEngineService {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   time.Duration(dlCfg.ConnectTimeoutSeconds) * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    true,
+	}
+
+	httpClient := &http.Client{
+		Transport: transport,
+		// No overall Timeout so large multi-GB files never time out mid-stream.
+	}
+
+	probeClient := &http.Client{
+		Transport: transport,
+		Timeout:   20 * time.Second,
+	}
+
+	worker := NewChunkWorkerService(httpClient, speedLimiter)
+
+	return &DownloadEngineService{
+		appCfg:       appCfg,
+		dlCfg:        dlCfg,
+		downloadRepo: downloadRepo,
+		chunkRepo:    chunkRepo,
+		categoryRepo: categoryRepo,
+		settingRepo:  settingRepo,
+		speedLimiter: speedLimiter,
+		assembler:    assembler,
+		worker:       worker,
+		events:       events,
+		httpClient:   httpClient,
+		probeClient:  probeClient,
+		active:       make(map[string]*activeTask),
+	}
+}
+
+// SetOnTaskFinished hooks the queue scheduler when any download completes/stops.
+func (e *DownloadEngineService) SetOnTaskFinished(fn func(downloadID, queueName string)) {
+	e.mu.Lock()
+	e.onTaskFinished = fn
+	e.mu.Unlock()
+}
+
+// SetOnQuitRequest hooks Wails runtime.Quit when "Quit app on completion" triggers.
+func (e *DownloadEngineService) SetOnQuitRequest(fn func()) {
+	e.mu.Lock()
+	e.onQuitRequest = fn
+	e.mu.Unlock()
+}
+
+// ProbeURL inspects remote URL headers using HEAD with an automatic GET Range=0-0 fallback.
+func (e *DownloadEngineService) ProbeURL(
+	ctx context.Context,
+	rawURL string,
+	headers map[string]string,
+	cookies, userAgent, referer string,
+) (*models.ProbeResult, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, fmt.Errorf("URL is required")
+	}
+
+	settings, _ := e.settingRepo.LoadAppSettings()
+	if userAgent == "" {
+		userAgent = settings.UserAgent
+	}
+
+	res, err := e.doHeadProbe(ctx, rawURL, headers, cookies, userAgent, referer)
+	// Fallback to GET bytes=0-0 when HEAD is disallowed, fails, or doesn't confirm size/ranges.
+	if err != nil || res.FileSize <= 0 || !res.ResumeCapable {
+		if rangeRes, rangeErr := e.doRangeProbe(ctx, rawURL, headers, cookies, userAgent, referer); rangeErr == nil {
+			if err != nil || rangeRes.FileSize > 0 || rangeRes.ResumeCapable {
+				res = rangeRes
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	cats, _ := e.categoryRepo.FindAll()
+	res.Category = utils.DetectCategory(res.FileName, cats)
+	return res, nil
+}
+
+func (e *DownloadEngineService) doHeadProbe(
+	ctx context.Context,
+	rawURL string,
+	headers map[string]string,
+	cookies, userAgent, referer string,
+) (*models.ProbeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyRequestHeaders(req, headers, cookies, userAgent, referer)
+
+	resp, err := e.probeClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HEAD returned HTTP %d", resp.StatusCode)
+	}
+
+	finalURL := resp.Request.URL.String()
+	acceptRanges := strings.ToLower(resp.Header.Get("Accept-Ranges"))
+	resumeCapable := strings.Contains(acceptRanges, "bytes") && resp.ContentLength > 0
+
+	return &models.ProbeResult{
+		URL:           rawURL,
+		FinalURL:      finalURL,
+		FileName:      utils.ExtractFileName(finalURL, resp.Header.Get("Content-Disposition")),
+		FileSize:      resp.ContentLength,
+		ContentType:   resp.Header.Get("Content-Type"),
+		ResumeCapable: resumeCapable,
+		StatusCode:    resp.StatusCode,
+	}, nil
+}
+
+func (e *DownloadEngineService) doRangeProbe(
+	ctx context.Context,
+	rawURL string,
+	headers map[string]string,
+	cookies, userAgent, referer string,
+) (*models.ProbeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyRequestHeaders(req, headers, cookies, userAgent, referer)
+	req.Header.Set("Range", "bytes=0-0")
+
+	resp, err := e.probeClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("GET probe returned HTTP %d", resp.StatusCode)
+	}
+
+	finalURL := resp.Request.URL.String()
+	fileSize := resp.ContentLength
+	resumeCapable := false
+
+	if resp.StatusCode == http.StatusPartialContent {
+		resumeCapable = true
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			if total := parseContentRangeTotal(cr); total > 0 {
+				fileSize = total
+			}
+		}
+	} else if strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") && fileSize > 0 {
+		resumeCapable = true
+	}
+
+	return &models.ProbeResult{
+		URL:           rawURL,
+		FinalURL:      finalURL,
+		FileName:      utils.ExtractFileName(finalURL, resp.Header.Get("Content-Disposition")),
+		FileSize:      fileSize,
+		ContentType:   resp.Header.Get("Content-Type"),
+		ResumeCapable: resumeCapable,
+		StatusCode:    resp.StatusCode,
+	}, nil
+}
+
+func parseContentRangeTotal(header string) int64 {
+	// Format: "bytes 0-0/123456"
+	parts := strings.Split(header, "/")
+	if len(parts) != 2 {
+		return -1
+	}
+	totalStr := strings.TrimSpace(parts[1])
+	if totalStr == "*" {
+		return -1
+	}
+	v, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+// AddDownload probes metadata (best-effort), creates a persisted Download record, and optionally starts it.
+func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*models.Download, error) {
+	req.URL = strings.TrimSpace(req.URL)
+	if req.URL == "" {
+		return nil, fmt.Errorf("download URL is required")
+	}
+
+	settings, _ := e.settingRepo.LoadAppSettings()
+	cats, _ := e.categoryRepo.FindAll()
+
+	ua := req.UserAgent
+	if ua == "" {
+		ua = settings.UserAgent
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
+
+	fileName := strings.TrimSpace(req.FileName)
+	finalURL := req.URL
+	var totalSize int64
+	resumeCapable := false
+
+	if probeErr == nil && probe != nil {
+		finalURL = probe.FinalURL
+		totalSize = probe.FileSize
+		resumeCapable = probe.ResumeCapable
+		if fileName == "" {
+			fileName = probe.FileName
+		}
+	}
+	if fileName == "" {
+		fileName = utils.ExtractFileName(finalURL, "")
+	}
+	fileName = utils.SanitizeFileName(fileName)
+
+	category := strings.TrimSpace(req.Category)
+	if category == "" {
+		category = utils.DetectCategory(fileName, cats)
+	}
+
+	saveDir := strings.TrimSpace(req.SaveDir)
+	if saveDir == "" {
+		saveDir = settings.DefaultSaveDir
+		// Check category-specific custom save dir
+		for _, c := range cats {
+			if c.Name == category && strings.TrimSpace(c.SaveDir) != "" {
+				saveDir = c.SaveDir
+				break
+			}
+		}
+		if settings.CategorizeSubfolders && category != "" {
+			saveDir = filepath.Join(saveDir, category)
+		}
+	}
+	if err := os.MkdirAll(saveDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create save directory: %w", err)
+	}
+
+	savePath, uniqueName := utils.UniqueFilePath(saveDir, fileName)
+
+	connections := req.Connections
+	if connections <= 0 {
+		connections = settings.DefaultConnections
+	}
+	if connections > e.dlCfg.MaxConnections {
+		connections = e.dlCfg.MaxConnections
+	}
+
+	queueName := strings.TrimSpace(req.QueueName)
+	if queueName == "" {
+		queueName = "Main Download Queue"
+	}
+
+	compAction := models.DefaultCompletionAction()
+	if req.CompletionAction != nil {
+		compAction = *req.CompletionAction
+	}
+
+	now := time.Now().UTC()
+	dl := &models.Download{
+		ID:               uuid.NewString(),
+		URL:              req.URL,
+		FinalURL:         finalURL,
+		FileName:         uniqueName,
+		SavePath:         savePath,
+		Category:         category,
+		QueueName:        queueName,
+		TotalSize:        totalSize,
+		Downloaded:       0,
+		Status:           models.StatusQueued,
+		StatusText:       "Queued",
+		ResumeCapable:    resumeCapable,
+		Connections:      connections,
+		SpeedLimitBPS:    req.SpeedLimitBPS,
+		TransferRate:     0,
+		TimeLeftSec:      -1,
+		Description:      req.Description,
+		Headers:          req.Headers,
+		Cookies:          req.Cookies,
+		UserAgent:        ua,
+		Referer:          req.Referer,
+		CompletionAction: compAction,
+		LastTryAt:        &now,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+
+	if err := e.downloadRepo.Create(dl); err != nil {
+		return nil, err
+	}
+
+	if dl.SpeedLimitBPS > 0 {
+		e.speedLimiter.SetDownloadLimit(dl.ID, dl.SpeedLimitBPS)
+	}
+
+	e.events.Emit("download:added", dl)
+
+	if req.StartImmediately {
+		if err := e.StartDownload(dl.ID); err != nil {
+			return dl, err
+		}
+		// Refresh status for caller
+		if fresh, err := e.downloadRepo.FindByID(dl.ID); err == nil && fresh != nil {
+			dl = fresh
+		}
+	}
+
+	return dl, nil
+}
+
+// StartDownload launches or resumes a download across parallel chunk goroutines.
+func (e *DownloadEngineService) StartDownload(id string) error {
+	e.mu.Lock()
+	if _, alreadyRunning := e.active[id]; alreadyRunning {
+		e.mu.Unlock()
+		return nil
+	}
+
+	dl, err := e.downloadRepo.FindByID(id)
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	if dl == nil {
+		e.mu.Unlock()
+		return fmt.Errorf("download %s not found", id)
+	}
+	if dl.Status == models.StatusCompleted {
+		e.mu.Unlock()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now().UTC()
+	dl.Status = models.StatusConnecting
+	dl.StatusText = "Connecting..."
+	dl.ErrorMessage = ""
+	dl.LastTryAt = &now
+	_ = e.downloadRepo.Update(dl)
+
+	task := &activeTask{
+		download: dl,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		etaSec:   -1,
+	}
+	e.active[id] = task
+	e.mu.Unlock()
+
+	if dl.SpeedLimitBPS > 0 {
+		e.speedLimiter.SetDownloadLimit(dl.ID, dl.SpeedLimitBPS)
+	}
+
+	e.events.Emit("download:updated", dl)
+
+	go e.runTask(ctx, task)
+	return nil
+}
+
+func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
+	defer close(task.done)
+	dl := task.download
+
+	defer func() {
+		e.mu.Lock()
+		delete(e.active, dl.ID)
+		onFin := e.onTaskFinished
+		e.mu.Unlock()
+
+		if onFin != nil {
+			onFin(dl.ID, dl.QueueName)
+		}
+	}()
+
+	settings, _ := e.settingRepo.LoadAppSettings()
+
+	// Step 1: Probe if we don't yet know file size or resume capability
+	if dl.TotalSize <= 0 {
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 20*time.Second)
+		probe, err := e.ProbeURL(probeCtx, dl.URL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
+		cancelProbe()
+		if err == nil && probe != nil {
+			if probe.FinalURL != "" {
+				dl.FinalURL = probe.FinalURL
+			}
+			dl.TotalSize = probe.FileSize
+			dl.ResumeCapable = probe.ResumeCapable
+			_ = e.downloadRepo.Update(dl)
+		}
+	}
+
+	targetURL := dl.FinalURL
+	if targetURL == "" {
+		targetURL = dl.URL
+	}
+
+	// Step 2: Load existing chunks for resume, or split fresh chunks
+	persistedChunks, _ := e.chunkRepo.FindByDownloadID(dl.ID)
+	canResumeExisting := dl.ResumeCapable && len(persistedChunks) > 0 && e.assembler.TempExists(dl.SavePath)
+
+	var modelChunks []models.Chunk
+	if canResumeExisting {
+		modelChunks = persistedChunks
+	} else {
+		modelChunks = e.buildChunks(dl)
+		if err := e.chunkRepo.ReplaceForDownload(dl.ID, modelChunks); err != nil {
+			e.failTask(dl, fmt.Errorf("init chunks: %w", err))
+			return
+		}
+		dl.Downloaded = 0
+	}
+
+	liveChunks := make([]*LiveChunk, len(modelChunks))
+	var initialDownloaded int64
+	for i, c := range modelChunks {
+		liveChunks[i] = NewLiveChunk(c)
+		initialDownloaded += c.Downloaded
+	}
+	task.mu.Lock()
+	task.chunks = liveChunks
+	task.mu.Unlock()
+
+	// Step 3: Prepare streaming random-access temp file
+	targetFile, err := e.assembler.PrepareFile(dl.SavePath, dl.TotalSize, canResumeExisting)
+	if err != nil {
+		e.failTask(dl, err)
+		return
+	}
+
+	dl.Status = models.StatusDownloading
+	dl.StatusText = "Receiving data..."
+	dl.Downloaded = initialDownloaded
+	_ = e.downloadRepo.Update(dl)
+
+	// Step 4: Launch periodic real-time UI emitter + WAL progress persister
+	stopTicker := make(chan struct{})
+	tickerDone := make(chan struct{})
+	go e.runProgressTicker(task, initialDownloaded, stopTicker, tickerDone)
+
+	// Step 5: Execute all chunk workers in parallel
+	errCh := make(chan error, len(liveChunks))
+	var wg sync.WaitGroup
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+
+	for _, lc := range liveChunks {
+		wg.Add(1)
+		go func(chunk *LiveChunk) {
+			defer wg.Done()
+			err := e.worker.Execute(workerCtx, ChunkWorkParams{
+				DownloadID:    dl.ID,
+				URL:           targetURL,
+				ResumeCapable: dl.ResumeCapable,
+				Headers:       dl.Headers,
+				Cookies:       dl.Cookies,
+				UserAgent:     dl.UserAgent,
+				Referer:       dl.Referer,
+				Target:        targetFile,
+				Chunk:         chunk,
+				MaxRetries:    settings.MaxRetries,
+				RetryDelay:    time.Duration(e.dlCfg.RetryDelaySeconds) * time.Second,
+				BufferSize:    e.dlCfg.BufferSizeBytes,
+				TotalChunks:   len(liveChunks),
+			})
+			if err != nil {
+				errCh <- err
+				if !errors.Is(err, context.Canceled) {
+					cancelWorkers()
+				}
+			}
+		}(lc)
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	// Stop progress ticker cleanly before final state flush
+	close(stopTicker)
+	<-tickerDone
+
+	// Collect any worker error
+	var workerErr error
+	for err := range errCh {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			workerErr = err
+			break
+		}
+	}
+
+	// Graceful fallback if multi-range was rejected with 200 OK
+	if errors.Is(workerErr, ErrRangeNotSupported) && dl.ResumeCapable {
+		_ = targetFile.Close()
+		dl.ResumeCapable = false
+		dl.Connections = 1
+		dl.Downloaded = 0
+		_ = e.downloadRepo.Update(dl)
+		_ = e.chunkRepo.DeleteByDownloadID(dl.ID)
+		// Re-run cleanly as single stream
+		e.runSingleStreamFallback(ctx, task, targetURL, settings.MaxRetries)
+		return
+	}
+
+	// Gather final chunk snapshots and exact total downloaded bytes
+	chunkSnaps, totalDownloaded := snapshotChunks(liveChunks)
+	dl.Downloaded = totalDownloaded
+
+	// Handle user-requested Pause / Cancel
+	if ctx.Err() != nil {
+		_ = targetFile.Close()
+		for i := range chunkSnaps {
+			if chunkSnaps[i].Status != models.ChunkCompleted {
+				chunkSnaps[i].Status = models.ChunkPaused
+				chunkSnaps[i].Info = "Paused"
+			}
+		}
+		dl.Status = models.StatusPaused
+		dl.StatusText = "Paused"
+		dl.TransferRate = 0
+		dl.TimeLeftSec = -1
+		dl.Progress = dl.ComputeProgress()
+
+		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+		_ = e.downloadRepo.Update(dl)
+		e.emitProgressSnapshot(dl, chunkSnaps)
+		e.events.Emit("download:updated", dl)
+		return
+	}
+
+	// Handle fatal worker error
+	if workerErr != nil {
+		_ = targetFile.Close()
+		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+		e.failTask(dl, workerErr)
+		return
+	}
+
+	// All chunks finished! Finalize file atomically
+	dl.Status = models.StatusAssembling
+	dl.StatusText = "Finalizing file..."
+	e.emitProgressSnapshot(dl, chunkSnaps)
+
+	expectedSize := dl.TotalSize
+	if expectedSize <= 0 {
+		dl.TotalSize = totalDownloaded
+	}
+
+	if err := e.assembler.Finalize(targetFile, expectedSize); err != nil {
+		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+		e.failTask(dl, err)
+		return
+	}
+
+	completedAt := time.Now().UTC()
+	dl.Status = models.StatusCompleted
+	dl.StatusText = "Complete"
+	dl.TransferRate = 0
+	dl.TimeLeftSec = 0
+	dl.Downloaded = dl.TotalSize
+	dl.Progress = 100
+	dl.CompletedAt = &completedAt
+	dl.ErrorMessage = ""
+
+	_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+	_ = e.downloadRepo.Update(dl)
+	e.speedLimiter.RemoveDownloadLimit(dl.ID)
+
+	e.emitProgressSnapshot(dl, chunkSnaps)
+	e.events.Emit("download:updated", dl)
+	e.events.Emit("download:completed", dl)
+
+	e.executeCompletionActions(dl)
+}
+
+func (e *DownloadEngineService) runSingleStreamFallback(ctx context.Context, task *activeTask, targetURL string, maxRetries int) {
+	dl := task.download
+	singleChunk := models.Chunk{
+		DownloadID: dl.ID,
+		Index:      1,
+		StartByte:  0,
+		EndByte:    -1,
+		Downloaded: 0,
+		Status:     models.ChunkPending,
+		Info:       "Connecting (single stream)...",
+	}
+	_ = e.chunkRepo.ReplaceForDownload(dl.ID, []models.Chunk{singleChunk})
+
+	lc := NewLiveChunk(singleChunk)
+	task.mu.Lock()
+	task.chunks = []*LiveChunk{lc}
+	task.mu.Unlock()
+
+	targetFile, err := e.assembler.PrepareFile(dl.SavePath, 0, false)
+	if err != nil {
+		e.failTask(dl, err)
+		return
+	}
+
+	stopTicker := make(chan struct{})
+	tickerDone := make(chan struct{})
+	go e.runProgressTicker(task, 0, stopTicker, tickerDone)
+
+	err = e.worker.Execute(ctx, ChunkWorkParams{
+		DownloadID:    dl.ID,
+		URL:           targetURL,
+		ResumeCapable: false,
+		Headers:       dl.Headers,
+		Cookies:       dl.Cookies,
+		UserAgent:     dl.UserAgent,
+		Referer:       dl.Referer,
+		Target:        targetFile,
+		Chunk:         lc,
+		MaxRetries:    maxRetries,
+		RetryDelay:    time.Duration(e.dlCfg.RetryDelaySeconds) * time.Second,
+		BufferSize:    e.dlCfg.BufferSizeBytes,
+		TotalChunks:   1,
+	})
+
+	close(stopTicker)
+	<-tickerDone
+
+	chunkSnaps, totalDownloaded := snapshotChunks([]*LiveChunk{lc})
+	dl.Downloaded = totalDownloaded
+
+	if ctx.Err() != nil {
+		_ = targetFile.Close()
+		dl.Status = models.StatusPaused
+		dl.StatusText = "Paused"
+		dl.TransferRate = 0
+		dl.TimeLeftSec = -1
+		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+		_ = e.downloadRepo.Update(dl)
+		e.emitProgressSnapshot(dl, chunkSnaps)
+		e.events.Emit("download:updated", dl)
+		return
+	}
+
+	if err != nil {
+		_ = targetFile.Close()
+		e.failTask(dl, err)
+		return
+	}
+
+	if err := e.assembler.Finalize(targetFile, 0); err != nil {
+		e.failTask(dl, err)
+		return
+	}
+
+	completedAt := time.Now().UTC()
+	dl.TotalSize = totalDownloaded
+	dl.Status = models.StatusCompleted
+	dl.StatusText = "Complete"
+	dl.TransferRate = 0
+	dl.TimeLeftSec = 0
+	dl.Progress = 100
+	dl.CompletedAt = &completedAt
+	_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+	_ = e.downloadRepo.Update(dl)
+	e.emitProgressSnapshot(dl, chunkSnaps)
+	e.events.Emit("download:updated", dl)
+	e.events.Emit("download:completed", dl)
+	e.executeCompletionActions(dl)
+}
+
+func (e *DownloadEngineService) buildChunks(dl *models.Download) []models.Chunk {
+	if !dl.ResumeCapable || dl.TotalSize <= 0 {
+		return []models.Chunk{{
+			DownloadID: dl.ID,
+			Index:      1,
+			StartByte:  0,
+			EndByte:    -1,
+			Downloaded: 0,
+			Status:     models.ChunkPending,
+			Info:       "Pending",
+		}}
+	}
+
+	numChunks := dl.Connections
+	if numChunks < 1 {
+		numChunks = 1
+	}
+	maxSensible := int(dl.TotalSize / e.dlCfg.MinChunkSizeBytes)
+	if maxSensible < 1 {
+		maxSensible = 1
+	}
+	if numChunks > maxSensible {
+		numChunks = maxSensible
+	}
+
+	chunks := make([]models.Chunk, 0, numChunks)
+	partSize := dl.TotalSize / int64(numChunks)
+
+	for i := 0; i < numChunks; i++ {
+		start := int64(i) * partSize
+		end := start + partSize - 1
+		if i == numChunks-1 {
+			end = dl.TotalSize - 1
+		}
+		chunks = append(chunks, models.Chunk{
+			DownloadID: dl.ID,
+			Index:      i + 1,
+			StartByte:  start,
+			EndByte:    end,
+			Downloaded: 0,
+			Status:     models.ChunkPending,
+			Info:       "Pending",
+		})
+	}
+	return chunks
+}
+
+func (e *DownloadEngineService) runProgressTicker(task *activeTask, startBytes int64, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+
+	uiInterval := time.Duration(e.appCfg.ProgressTickMs) * time.Millisecond
+	if uiInterval < 200*time.Millisecond {
+		uiInterval = 300 * time.Millisecond
+	}
+	persistInterval := time.Duration(e.appCfg.PersistTickMs) * time.Millisecond
+	if persistInterval < 500*time.Millisecond {
+		persistInterval = 1500 * time.Millisecond
+	}
+
+	uiTicker := time.NewTicker(uiInterval)
+	persistTicker := time.NewTicker(persistInterval)
+	defer uiTicker.Stop()
+	defer persistTicker.Stop()
+
+	lastBytes := startBytes
+	lastTick := time.Now()
+	var smoothSpeed float64
+
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-uiTicker.C:
+			task.mu.RLock()
+			liveChunks := task.chunks
+			task.mu.RUnlock()
+
+			chunkSnaps, totalDownloaded := snapshotChunks(liveChunks)
+			elapsed := now.Sub(lastTick).Seconds()
+			if elapsed > 0 {
+				delta := totalDownloaded - lastBytes
+				if delta < 0 {
+					delta = 0
+				}
+				instant := float64(delta) / elapsed
+				if smoothSpeed == 0 {
+					smoothSpeed = instant
+				} else {
+					smoothSpeed = smoothSpeed*0.65 + instant*0.35
+				}
+				lastBytes = totalDownloaded
+				lastTick = now
+			}
+
+			speedBPS := int64(smoothSpeed)
+			dl := task.download
+			eta := utils.CalculateETA(dl.TotalSize, totalDownloaded, speedBPS)
+
+			task.mu.Lock()
+			task.speedBPS = speedBPS
+			task.etaSec = eta
+			dl.Downloaded = totalDownloaded
+			dl.TransferRate = speedBPS
+			dl.TimeLeftSec = eta
+			dl.Progress = dl.ComputeProgress()
+			dlCopy := *dl
+			task.mu.Unlock()
+
+			e.emitProgressSnapshot(&dlCopy, chunkSnaps)
+
+		case <-persistTicker.C:
+			task.mu.RLock()
+			liveChunks := task.chunks
+			dl := task.download
+			speedBPS := task.speedBPS
+			eta := task.etaSec
+			task.mu.RUnlock()
+
+			chunkSnaps, totalDownloaded := snapshotChunks(liveChunks)
+			_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+			_ = e.downloadRepo.UpdateProgress(dl.ID, totalDownloaded, dl.TotalSize, speedBPS, eta, dl.Status, dl.StatusText)
+		}
+	}
+}
+
+func snapshotChunks(chunks []*LiveChunk) ([]models.ChunkProgress, int64) {
+	snaps := make([]models.ChunkProgress, len(chunks))
+	var total int64
+	for i, c := range chunks {
+		s := c.Snapshot()
+		snaps[i] = s
+		total += s.Downloaded
+	}
+	return snaps, total
+}
+
+func (e *DownloadEngineService) emitProgressSnapshot(dl *models.Download, chunks []models.ChunkProgress) {
+	snap := models.ProgressSnapshot{
+		DownloadID:    dl.ID,
+		Status:        dl.Status,
+		StatusText:    dl.StatusText,
+		TotalSize:     dl.TotalSize,
+		Downloaded:    dl.Downloaded,
+		Progress:      dl.ComputeProgress(),
+		TransferRate:  dl.TransferRate,
+		TimeLeftSec:   dl.TimeLeftSec,
+		ResumeCapable: dl.ResumeCapable,
+		SpeedLimitBPS: dl.SpeedLimitBPS,
+		ErrorMessage:  dl.ErrorMessage,
+		Chunks:        chunks,
+	}
+	e.events.Emit("download:progress", snap)
+}
+
+func (e *DownloadEngineService) failTask(dl *models.Download, err error) {
+	dl.Status = models.StatusError
+	dl.StatusText = "Error"
+	dl.TransferRate = 0
+	dl.TimeLeftSec = -1
+	dl.ErrorMessage = err.Error()
+	_ = e.downloadRepo.Update(dl)
+	e.events.Emit("download:updated", dl)
+}
+
+func (e *DownloadEngineService) executeCompletionActions(dl *models.Download) {
+	action := dl.CompletionAction
+	if action.OpenFile {
+		_ = utils.OpenFile(dl.SavePath)
+	}
+	if action.OpenFolder {
+		_ = utils.OpenFolder(dl.SavePath)
+	}
+	if action.QuitApp {
+		e.mu.RLock()
+		activeCount := len(e.active)
+		quitFn := e.onQuitRequest
+		e.mu.RUnlock()
+		if activeCount <= 1 && quitFn != nil {
+			go func() {
+				time.Sleep(1200 * time.Millisecond)
+				quitFn()
+			}()
+		}
+	}
+}
+
+// StopDownload pauses an active download and waits until chunk progress is safely persisted.
+func (e *DownloadEngineService) StopDownload(id string) error {
+	e.mu.RLock()
+	task, ok := e.active[id]
+	e.mu.RUnlock()
+
+	if !ok {
+		dl, err := e.downloadRepo.FindByID(id)
+		if err != nil || dl == nil {
+			return err
+		}
+		if dl.Status == models.StatusQueued || dl.Status == models.StatusConnecting || dl.Status == models.StatusDownloading {
+			dl.Status = models.StatusPaused
+			dl.StatusText = "Paused"
+			dl.TransferRate = 0
+			dl.TimeLeftSec = -1
+			_ = e.downloadRepo.Update(dl)
+			e.events.Emit("download:updated", dl)
+		}
+		return nil
+	}
+
+	task.cancel()
+	<-task.done
+	return nil
+}
+
+// StopAll pauses every active download concurrently.
+func (e *DownloadEngineService) StopAll() error {
+	e.mu.RLock()
+	tasks := make([]*activeTask, 0, len(e.active))
+	for _, t := range e.active {
+		tasks = append(tasks, t)
+	}
+	e.mu.RUnlock()
+
+	for _, t := range tasks {
+		t.cancel()
+	}
+	for _, t := range tasks {
+		<-t.done
+	}
+	return nil
+}
+
+// DeleteDownload stops an item if active, removes it from SQLite, and cleans up files.
+func (e *DownloadEngineService) DeleteDownload(id string, deleteFromDisk bool) error {
+	_ = e.StopDownload(id)
+
+	dl, err := e.downloadRepo.FindByID(id)
+	if err != nil {
+		return err
+	}
+	if dl != nil {
+		_ = e.assembler.CleanupTemp(dl.SavePath)
+		if deleteFromDisk && dl.SavePath != "" {
+			_ = os.Remove(dl.SavePath)
+		}
+	}
+
+	e.speedLimiter.RemoveDownloadLimit(id)
+	if err := e.downloadRepo.Delete(id); err != nil {
+		return err
+	}
+	e.events.Emit("download:removed", map[string]string{"id": id})
+	return nil
+}
+
+// DeleteCompleted removes all completed records from the database (keeps finished files on disk).
+func (e *DownloadEngineService) DeleteCompleted() (int64, error) {
+	n, err := e.downloadRepo.DeleteCompleted()
+	if err != nil {
+		return 0, err
+	}
+	e.events.Emit("download:bulk_updated", map[string]any{"deletedCompleted": n})
+	return n, nil
+}
+
+// GetLiveSnapshot returns real-time progress and per-connection chunks for any download ID.
+func (e *DownloadEngineService) GetLiveSnapshot(id string) (*models.ProgressSnapshot, error) {
+	e.mu.RLock()
+	task, ok := e.active[id]
+	e.mu.RUnlock()
+
+	if ok {
+		task.mu.RLock()
+		dl := *task.download
+		liveChunks := task.chunks
+		task.mu.RUnlock()
+		chunkSnaps, _ := snapshotChunks(liveChunks)
+		return &models.ProgressSnapshot{
+			DownloadID:    dl.ID,
+			Status:        dl.Status,
+			StatusText:    dl.StatusText,
+			TotalSize:     dl.TotalSize,
+			Downloaded:    dl.Downloaded,
+			Progress:      dl.ComputeProgress(),
+			TransferRate:  dl.TransferRate,
+			TimeLeftSec:   dl.TimeLeftSec,
+			ResumeCapable: dl.ResumeCapable,
+			SpeedLimitBPS: dl.SpeedLimitBPS,
+			ErrorMessage:  dl.ErrorMessage,
+			Chunks:        chunkSnaps,
+		}, nil
+	}
+
+	dl, err := e.downloadRepo.FindByID(id)
+	if err != nil || dl == nil {
+		return nil, err
+	}
+
+	chunks, _ := e.chunkRepo.FindByDownloadID(id)
+	snaps := make([]models.ChunkProgress, len(chunks))
+	for i, c := range chunks {
+		total := c.TotalBytes()
+		var pct float64
+		if c.Status == models.ChunkCompleted || dl.Status == models.StatusCompleted {
+			pct = 100
+		} else if total > 0 {
+			pct = (float64(c.Downloaded) / float64(total)) * 100
+		}
+		snaps[i] = models.ChunkProgress{
+			Index:      c.Index,
+			StartByte:  c.StartByte,
+			EndByte:    c.EndByte,
+			Downloaded: c.Downloaded,
+			TotalBytes: total,
+			Progress:   pct,
+			Status:     c.Status,
+			Info:       c.Info,
+		}
+	}
+
+	return &models.ProgressSnapshot{
+		DownloadID:    dl.ID,
+		Status:        dl.Status,
+		StatusText:    dl.StatusText,
+		TotalSize:     dl.TotalSize,
+		Downloaded:    dl.Downloaded,
+		Progress:      dl.ComputeProgress(),
+		TransferRate:  dl.TransferRate,
+		TimeLeftSec:   dl.TimeLeftSec,
+		ResumeCapable: dl.ResumeCapable,
+		SpeedLimitBPS: dl.SpeedLimitBPS,
+		ErrorMessage:  dl.ErrorMessage,
+		Chunks:        snaps,
+	}, nil
+}
+
+// SetDownloadSpeedLimit updates a download's real-time speed limit in bytes/sec (0 = unlimited).
+func (e *DownloadEngineService) SetDownloadSpeedLimit(id string, limitBPS int64) error {
+	if limitBPS < 0 {
+		limitBPS = 0
+	}
+	if err := e.downloadRepo.UpdateSpeedLimit(id, limitBPS); err != nil {
+		return err
+	}
+	e.speedLimiter.SetDownloadLimit(id, limitBPS)
+
+	e.mu.RLock()
+	if task, ok := e.active[id]; ok {
+		task.mu.Lock()
+		task.download.SpeedLimitBPS = limitBPS
+		task.mu.Unlock()
+	}
+	e.mu.RUnlock()
+
+	if dl, err := e.downloadRepo.FindByID(id); err == nil && dl != nil {
+		e.events.Emit("download:updated", dl)
+	}
+	return nil
+}
+
+// SetCompletionAction updates the "Options on completion" flags for a download.
+func (e *DownloadEngineService) SetCompletionAction(id string, action models.CompletionAction) error {
+	if err := e.downloadRepo.UpdateCompletionAction(id, action); err != nil {
+		return err
+	}
+	e.mu.RLock()
+	if task, ok := e.active[id]; ok {
+		task.mu.Lock()
+		task.download.CompletionAction = action
+		task.mu.Unlock()
+	}
+	e.mu.RUnlock()
+	return nil
+}
+
+// ActiveCount returns the number of currently downloading items.
+func (e *DownloadEngineService) ActiveCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.active)
+}
+
+// ActiveCountInQueue returns active downloads belonging to a specific queue.
+func (e *DownloadEngineService) ActiveCountInQueue(queueName string) int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	cnt := 0
+	for _, t := range e.active {
+		if t.download.QueueName == queueName {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// TotalTransferRate returns the aggregate download speed across all active tasks.
+func (e *DownloadEngineService) TotalTransferRate() int64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var sum int64
+	for _, t := range e.active {
+		t.mu.RLock()
+		sum += t.speedBPS
+		t.mu.RUnlock()
+	}
+	return sum
+}
+
+// Shutdown pauses all active downloads and ensures chunk progress is flushed to SQLite.
+func (e *DownloadEngineService) Shutdown() {
+	_ = e.StopAll()
+}

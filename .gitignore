@@ -1,0 +1,17 @@
+# Binaries & build outputs
+ngun-x
+ngun-x.exe
+build/bin/
+frontend/dist/
+frontend/node_modules/
+
+# SQLite local files
+*.db
+*.db-wal
+*.db-shm
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

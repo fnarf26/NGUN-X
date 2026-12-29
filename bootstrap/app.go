@@ -1,0 +1,147 @@
+//go:build !bindings
+
+package bootstrap
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"ngun-x/app/controllers"
+	"ngun-x/app/repositories"
+	"ngun-x/app/services"
+	"ngun-x/config"
+	"ngun-x/database"
+	"ngun-x/routes"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+// Application holds all wired dependencies for NGUN-X (DI container).
+type Application struct {
+	AppConfig config.AppConfig
+	DB        *database.SQLite
+	Events    *services.EventBus
+
+	// Services
+	SpeedLimiter   *services.SpeedLimiterService
+	FileAssembler  *services.FileAssemblerService
+	DownloadEngine *services.DownloadEngineService
+	QueueScheduler *services.QueueSchedulerService
+
+	// Controllers (bound to Wails frontend)
+	DownloadController *controllers.DownloadController
+	CategoryController *controllers.CategoryController
+	SettingsController *controllers.SettingsController
+	QueueController    *controllers.QueueController
+
+	// Localhost HTTP/WebSocket Bridge
+	Bridge *routes.BridgeServer
+
+	unsubWails func()
+}
+
+// Boot initializes configuration, SQLite WAL database, repositories, services,
+// controllers, and the localhost bridge server.
+func Boot() (*Application, error) {
+	appCfg := config.DefaultAppConfig()
+	dbCfg := config.DefaultDatabaseConfig(appCfg.DataDir)
+	dlCfg := config.DefaultDownloaderConfig()
+
+	db, err := database.Connect(dbCfg)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap database: %w", err)
+	}
+
+	// Repositories
+	downloadRepo := repositories.NewDownloadRepository(db.DB)
+	chunkRepo := repositories.NewChunkRepository(db.DB)
+	categoryRepo := repositories.NewCategoryRepository(db.DB)
+	settingRepo := repositories.NewSettingRepository(db.DB, appCfg, dlCfg)
+	queueRepo := repositories.NewQueueRepository(db.DB)
+
+	// Recover cleanly from any interrupted session
+	_ = downloadRepo.ResetActiveToPaused()
+
+	settings, err := settingRepo.LoadAppSettings()
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+
+	// Core Services
+	events := services.NewEventBus()
+	speedLimiter := services.NewSpeedLimiterService(settings.GlobalSpeedLimitOn, settings.GlobalSpeedLimitBPS)
+	assembler := services.NewFileAssemblerService(dlCfg.TempExtension)
+	engine := services.NewDownloadEngineService(
+		appCfg, dlCfg,
+		downloadRepo, chunkRepo, categoryRepo, settingRepo,
+		speedLimiter, assembler, events,
+	)
+	scheduler := services.NewQueueSchedulerService(queueRepo, downloadRepo, engine, events)
+
+	// Controllers
+	downloadCtrl := controllers.NewDownloadController(downloadRepo, engine, events)
+	categoryCtrl := controllers.NewCategoryController(categoryRepo, downloadRepo)
+	settingsCtrl := controllers.NewSettingsController(settingRepo, speedLimiter, engine, events)
+	queueCtrl := controllers.NewQueueController(queueRepo, scheduler)
+
+	// Localhost Bridge Server
+	bridgePort := settings.BridgePort
+	if bridgePort <= 0 {
+		bridgePort = appCfg.BridgePort
+	}
+	bridge := routes.NewBridgeServer(appCfg.BridgeHost, bridgePort, appCfg.Version, downloadCtrl, events)
+	settingsCtrl.SetBridgeInspector(bridge)
+
+	return &Application{
+		AppConfig:          appCfg,
+		DB:                 db,
+		Events:             events,
+		SpeedLimiter:       speedLimiter,
+		FileAssembler:      assembler,
+		DownloadEngine:     engine,
+		QueueScheduler:     scheduler,
+		DownloadController: downloadCtrl,
+		CategoryController: categoryCtrl,
+		SettingsController: settingsCtrl,
+		QueueController:    queueCtrl,
+		Bridge:             bridge,
+	}, nil
+}
+
+// OnStartup is invoked by Wails once the native desktop window context is ready.
+func (a *Application) OnStartup(ctx context.Context) {
+	a.DownloadController.SetContext(ctx)
+
+	// Forward all Engine EventBus events to the Wails frontend
+	a.unsubWails = a.Events.Subscribe(func(event string, payload any) {
+		runtime.EventsEmit(ctx, event, payload)
+	})
+
+	a.DownloadEngine.SetOnQuitRequest(func() {
+		runtime.Quit(ctx)
+	})
+
+	a.QueueScheduler.StartBackgroundLoop()
+
+	settings, err := a.SettingsController.GetSettings()
+	if err == nil && settings.BridgeEnabled {
+		if err := a.Bridge.Start(); err != nil {
+			log.Printf("[NGUN-X] Warning: Localhost bridge failed to start: %v", err)
+		} else {
+			log.Printf("[NGUN-X] Localhost bridge listening on http://%s", a.Bridge.Address())
+		}
+	}
+}
+
+// OnShutdown cleanly pauses active downloads, flushes SQLite WAL, and stops background servers.
+func (a *Application) OnShutdown(_ context.Context) {
+	if a.unsubWails != nil {
+		a.unsubWails()
+	}
+	a.QueueScheduler.StopBackgroundLoop()
+	_ = a.Bridge.Stop()
+	a.DownloadEngine.Shutdown()
+	_ = a.DB.Close()
+}

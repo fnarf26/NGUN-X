@@ -18,17 +18,22 @@ import (
 )
 
 // BridgeServer exposes a Localhost HTTP + WebSocket API (default 127.0.0.1:45890)
-// so Chrome/Firefox browser extensions can hand off URLs, cookies, and User-Agents.
+// serving both browser extensions (Chrome/Firefox) and NGUN-X native OS child windows.
 type BridgeServer struct {
-	host       string
-	port       int
-	version    string
-	download   *controllers.DownloadController
-	events     *services.EventBus
-	server     *http.Server
-	unsub      func()
+	host     string
+	port     int
+	version  string
+	download *controllers.DownloadController
+	category *controllers.CategoryController
+	settings *controllers.SettingsController
+	queue    *controllers.QueueController
+	window   *controllers.WindowController
+	events   *services.EventBus
+	server   *http.Server
+	unsub    func()
 
 	mu      sync.RWMutex
+	writeMu sync.Mutex
 	running bool
 	address string
 	clients map[*websocket.Conn]struct{}
@@ -45,7 +50,7 @@ func NewBridgeServer(
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	if port <= 0 {
+	if port < 0 {
 		port = 45890
 	}
 	return &BridgeServer{
@@ -57,6 +62,19 @@ func NewBridgeServer(
 		address:  fmt.Sprintf("%s:%d", host, port),
 		clients:  make(map[*websocket.Conn]struct{}),
 	}
+}
+
+// AttachControllers wires additional controllers used by native OS child windows.
+func (b *BridgeServer) AttachControllers(
+	category *controllers.CategoryController,
+	settings *controllers.SettingsController,
+	queue *controllers.QueueController,
+	window *controllers.WindowController,
+) {
+	b.category = category
+	b.settings = settings
+	b.queue = queue
+	b.window = window
 }
 
 // IsRunning reports whether the localhost HTTP/WebSocket bridge is actively listening.
@@ -73,10 +91,15 @@ func (b *BridgeServer) Address() string {
 	return b.address
 }
 
-// Start binds to 127.0.0.1:<port> and starts serving HTTP & WebSocket endpoints in background.
+// Start binds to 127.0.0.1:<port> (falling back to an ephemeral loopback port if busy)
+// and serves HTTP & WebSocket endpoints in background.
 func (b *BridgeServer) Start() error {
 	addr := fmt.Sprintf("%s:%d", b.host, b.port)
 	ln, err := net.Listen("tcp", addr)
+	if err != nil && b.port != 0 {
+		// Fall back to OS-assigned loopback port so native child windows always work
+		ln, err = net.Listen("tcp", fmt.Sprintf("%s:0", b.host))
+	}
 	if err != nil {
 		return fmt.Errorf("bind localhost bridge %s: %w", addr, err)
 	}
@@ -85,7 +108,22 @@ func (b *BridgeServer) Start() error {
 	mux.HandleFunc("/api/v1/health", b.withCORS(b.handleHealth))
 	mux.HandleFunc("/api/v1/probe", b.withCORS(b.handleProbe))
 	mux.HandleFunc("/api/v1/downloads", b.withCORS(b.handleDownloads))
+	mux.HandleFunc("/api/v1/downloads/delete-multiple", b.withCORS(b.handleDeleteMultiple))
+	mux.HandleFunc("/api/v1/downloads/delete-completed", b.withCORS(b.handleDeleteCompleted))
 	mux.HandleFunc("/api/v1/downloads/", b.withCORS(b.handleDownloadByID))
+	mux.HandleFunc("/api/v1/categories", b.withCORS(b.handleCategories))
+	mux.HandleFunc("/api/v1/categories/summary", b.withCORS(b.handleCategorySummary))
+	mux.HandleFunc("/api/v1/categories/update", b.withCORS(b.handleCategoryUpdate))
+	mux.HandleFunc("/api/v1/settings", b.withCORS(b.handleSettings))
+	mux.HandleFunc("/api/v1/settings/speed-limit", b.withCORS(b.handleGlobalSpeedLimit))
+	mux.HandleFunc("/api/v1/bridge-status", b.withCORS(b.handleBridgeStatus))
+	mux.HandleFunc("/api/v1/media-tools", b.withCORS(b.handleMediaTools))
+	mux.HandleFunc("/api/v1/media-tools/ensure", b.withCORS(b.handleEnsureMediaTools))
+	mux.HandleFunc("/api/v1/queues", b.withCORS(b.handleQueues))
+	mux.HandleFunc("/api/v1/queues/update", b.withCORS(b.handleQueueUpdate))
+	mux.HandleFunc("/api/v1/queues/start", b.withCORS(b.handleQueueStart))
+	mux.HandleFunc("/api/v1/queues/stop", b.withCORS(b.handleQueueStop))
+	mux.HandleFunc("/api/v1/windows/open", b.withCORS(b.handleWindowOpen))
 	mux.HandleFunc("/ws", b.handleWebSocket)
 
 	b.server = &http.Server{
@@ -137,14 +175,23 @@ func (b *BridgeServer) Stop() error {
 	return nil
 }
 
+func isAllowedBridgeOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	lower := strings.ToLower(origin)
+	return strings.Contains(lower, "wails") ||
+		strings.HasPrefix(lower, "chrome-extension://") ||
+		strings.HasPrefix(lower, "moz-extension://") ||
+		strings.HasPrefix(lower, "http://localhost") ||
+		strings.HasPrefix(lower, "http://127.0.0.1") ||
+		strings.HasPrefix(lower, "https://wails.localhost")
+}
+
 func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin == "" ||
-			strings.HasPrefix(origin, "chrome-extension://") ||
-			strings.HasPrefix(origin, "moz-extension://") ||
-			strings.HasPrefix(origin, "http://localhost") ||
-			strings.HasPrefix(origin, "http://127.0.0.1") {
+		if isAllowedBridgeOrigin(origin) {
 			if origin != "" {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 			} else {
@@ -213,7 +260,6 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
 			return
 		}
-		// Browser extension handoff defaults to immediate start unless explicitly queued
 		if !req.StartImmediately && req.QueueName == "" {
 			req.StartImmediately = true
 		}
@@ -227,6 +273,39 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+func (b *BridgeServer) handleDeleteMultiple(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var payload struct {
+		IDs            []string `json:"ids"`
+		DeleteFromDisk bool     `json:"deleteFromDisk"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := b.download.DeleteMultiple(payload.IDs, payload.DeleteFromDisk); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": len(payload.IDs)})
+}
+
+func (b *BridgeServer) handleDeleteCompleted(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	n, err := b.download.DeleteCompleted()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": n})
 }
 
 func (b *BridgeServer) handleDownloadByID(w http.ResponseWriter, r *http.Request) {
@@ -252,7 +331,8 @@ func (b *BridgeServer) handleDownloadByID(w http.ResponseWriter, r *http.Request
 			}
 			writeJSON(w, http.StatusOK, snap)
 		case http.MethodDelete:
-			if err := b.download.DeleteDownload(id, false); err != nil {
+			delDisk := r.URL.Query().Get("deleteFromDisk") == "true"
+			if err := b.download.DeleteDownload(id, delDisk); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
@@ -264,6 +344,20 @@ func (b *BridgeServer) handleDownloadByID(w http.ResponseWriter, r *http.Request
 	}
 
 	action := parts[1]
+	if action == "detail" && r.Method == http.MethodGet {
+		dl, err := b.download.GetDownload(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if dl == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "download not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, dl)
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
@@ -282,21 +376,295 @@ func (b *BridgeServer) handleDownloadByID(w http.ResponseWriter, r *http.Request
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "started"})
+	case "speed-limit":
+		var payload struct {
+			LimitBPS int64 `json:"limitBps"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if err := b.download.SetDownloadSpeedLimit(id, payload.LimitBPS); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	case "completion":
+		var act models.CompletionAction
+		if err := json.NewDecoder(r.Body).Decode(&act); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := b.download.SetCompletionAction(id, act); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	case "open-file":
+		if err := b.download.OpenFile(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	case "open-folder":
+		if err := b.download.OpenFolder(id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
 	}
+}
+
+func (b *BridgeServer) handleCategories(w http.ResponseWriter, r *http.Request) {
+	if b.category == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "category controller unavailable"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		list, err := b.category.ListCategories()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var payload struct {
+			Name       string `json:"name"`
+			Extensions string `json:"extensions"`
+			SaveDir    string `json:"saveDir"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := b.category.CreateCategory(payload.Name, payload.Extensions, payload.SaveDir); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (b *BridgeServer) handleCategorySummary(w http.ResponseWriter, r *http.Request) {
+	if b.category == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	sum, err := b.category.GetSummary()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (b *BridgeServer) handleCategoryUpdate(w http.ResponseWriter, r *http.Request) {
+	if b.category == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var cat models.Category
+	if err := json.NewDecoder(r.Body).Decode(&cat); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := b.category.UpdateCategory(cat); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s, err := b.settings.GetSettings()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, s)
+	case http.MethodPost:
+		var s models.AppSettings
+		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := b.settings.SaveSettings(s); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+	}
+}
+
+func (b *BridgeServer) handleGlobalSpeedLimit(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var payload struct {
+		Enabled  bool  `json:"enabled"`
+		LimitBPS int64 `json:"limitBps"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := b.settings.SetGlobalSpeedLimit(payload.Enabled, payload.LimitBPS); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleBridgeStatus(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, b.settings.GetBridgeStatus())
+}
+
+func (b *BridgeServer) handleMediaTools(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, b.settings.GetMediaToolStatus())
+}
+
+func (b *BridgeServer) handleEnsureMediaTools(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var payload struct {
+		ForceUpdate bool `json:"forceUpdate"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	st, err := b.settings.EnsureVideoEngine(payload.ForceUpdate)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"status": st, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (b *BridgeServer) handleQueues(w http.ResponseWriter, r *http.Request) {
+	if b.queue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		list, err := b.queue.ListQueues()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var payload struct {
+			Name          string `json:"name"`
+			MaxConcurrent int    `json:"maxConcurrent"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		if err := b.queue.CreateQueue(payload.Name, payload.MaxConcurrent); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+	}
+}
+
+func (b *BridgeServer) handleQueueUpdate(w http.ResponseWriter, r *http.Request) {
+	if b.queue == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var q models.Queue
+	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := b.queue.UpdateQueue(q); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleQueueStart(w http.ResponseWriter, r *http.Request) {
+	if b.queue == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var payload struct {
+		Name string `json:"name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	if err := b.queue.StartQueue(payload.Name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleQueueStop(w http.ResponseWriter, r *http.Request) {
+	if b.queue == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var payload struct {
+		Name string `json:"name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	if err := b.queue.StopQueue(payload.Name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleWindowOpen(w http.ResponseWriter, r *http.Request) {
+	if b.window == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	var payload struct {
+		Mode  string `json:"mode"`
+		Param string `json:"param"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := b.window.OpenChildWindow(payload.Mode, payload.Param); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 4096,
 	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		return origin == "" ||
-			strings.HasPrefix(origin, "chrome-extension://") ||
-			strings.HasPrefix(origin, "moz-extension://") ||
-			strings.HasPrefix(origin, "http://localhost") ||
-			strings.HasPrefix(origin, "http://127.0.0.1")
+		return isAllowedBridgeOrigin(r.Header.Get("Origin"))
 	},
 }
 
@@ -329,6 +697,9 @@ func (b *BridgeServer) broadcastWS(msg any) {
 	if err != nil {
 		return
 	}
+
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
 
 	b.mu.RLock()
 	conns := make([]*websocket.Conn, 0, len(b.clients))

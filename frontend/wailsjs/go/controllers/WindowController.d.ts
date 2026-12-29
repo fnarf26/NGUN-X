@@ -3,7 +3,13 @@
 
 export function CanCloseMainWindow():Promise<boolean>;
 
+export function CloseAllChildren():Promise<void>;
+
 export function GetOpenWindowCount():Promise<number>;
+
+export function OpenChildWindow(arg1:string,arg2:string):Promise<void>;
+
+export function SetBridgeAddressProvider(arg1:any):Promise<void>;
 
 export function SetForceQuit(arg1:boolean):Promise<void>;
 

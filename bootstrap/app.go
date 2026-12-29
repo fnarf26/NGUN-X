@@ -35,6 +35,7 @@ type Application struct {
 	SettingsController *controllers.SettingsController
 	QueueController    *controllers.QueueController
 	WindowController   *controllers.WindowController
+	ChildController    *controllers.ChildController
 
 	// Localhost HTTP/WebSocket Bridge
 	Bridge *routes.BridgeServer
@@ -87,13 +88,20 @@ func Boot() (*Application, error) {
 	settingsCtrl := controllers.NewSettingsController(settingRepo, speedLimiter, engine, events)
 	queueCtrl := controllers.NewQueueController(queueRepo, scheduler)
 	windowCtrl := controllers.NewWindowController(events)
+	childCtrl := controllers.NewChildController(controllers.ChildWindowConfig{IsChild: false})
 
 	// Localhost Bridge Server
 	bridgePort := settings.BridgePort
 	if bridgePort <= 0 {
 		bridgePort = appCfg.BridgePort
 	}
+	if !settings.BridgeEnabled {
+		// Still bind an ephemeral loopback port so native child OS windows work seamlessly
+		bridgePort = 0
+	}
 	bridge := routes.NewBridgeServer(appCfg.BridgeHost, bridgePort, appCfg.Version, downloadCtrl, events)
+	bridge.AttachControllers(categoryCtrl, settingsCtrl, queueCtrl, windowCtrl)
+	windowCtrl.SetBridgeAddressProvider(bridge.Address)
 	settingsCtrl.SetBridgeInspector(bridge)
 
 	return &Application{
@@ -109,6 +117,7 @@ func Boot() (*Application, error) {
 		SettingsController: settingsCtrl,
 		QueueController:    queueCtrl,
 		WindowController:   windowCtrl,
+		ChildController:    childCtrl,
 		Bridge:             bridge,
 	}, nil
 }
@@ -116,6 +125,7 @@ func Boot() (*Application, error) {
 // OnStartup is invoked by Wails once the native desktop window context is ready.
 func (a *Application) OnStartup(ctx context.Context) {
 	a.DownloadController.SetContext(ctx)
+	a.ChildController.SetContext(ctx)
 
 	// Forward all Engine EventBus events to the Wails frontend
 	a.unsubWails = a.Events.Subscribe(func(event string, payload any) {
@@ -130,13 +140,11 @@ func (a *Application) OnStartup(ctx context.Context) {
 	a.QueueScheduler.StartBackgroundLoop()
 	a.DownloadEngine.MediaTools().EnsureYtDlpAsync()
 
-	settings, err := a.SettingsController.GetSettings()
-	if err == nil && settings.BridgeEnabled {
-		if err := a.Bridge.Start(); err != nil {
-			log.Printf("[NGUN-X] Warning: Localhost bridge failed to start: %v", err)
-		} else {
-			log.Printf("[NGUN-X] Localhost bridge listening on http://%s", a.Bridge.Address())
-		}
+	// Always start loopback bridge so spawned native OS child windows communicate in real time
+	if err := a.Bridge.Start(); err != nil {
+		log.Printf("[NGUN-X] Warning: Localhost bridge failed to start: %v", err)
+	} else {
+		log.Printf("[NGUN-X] Localhost bridge listening on http://%s", a.Bridge.Address())
 	}
 }
 
@@ -150,6 +158,7 @@ func (a *Application) OnShutdown(_ context.Context) {
 	if a.unsubWails != nil {
 		a.unsubWails()
 	}
+	a.WindowController.CloseAllChildren()
 	a.QueueScheduler.StopBackgroundLoop()
 	_ = a.Bridge.Stop()
 	a.DownloadEngine.Shutdown()

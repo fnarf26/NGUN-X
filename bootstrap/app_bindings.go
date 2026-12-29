@@ -16,6 +16,7 @@ type Application struct {
 	SettingsController *controllers.SettingsController
 	QueueController    *controllers.QueueController
 	WindowController   *controllers.WindowController
+	ChildController    *controllers.ChildController
 }
 
 // Boot returns empty controller instances for Wails bindings reflection.
@@ -26,6 +27,7 @@ func Boot() (*Application, error) {
 		SettingsController: &controllers.SettingsController{},
 		QueueController:    &controllers.QueueController{},
 		WindowController:   &controllers.WindowController{},
+		ChildController:    &controllers.ChildController{},
 	}, nil
 }
 

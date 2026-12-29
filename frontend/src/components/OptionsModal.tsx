@@ -13,16 +13,11 @@ import {
 } from 'lucide-react';
 import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
 import api from '../services/bridge';
-import { FloatingWindow } from './FloatingWindow';
 
 interface OptionsModalProps {
   settings: AppSettings;
   categories: Category[];
   bridgeStatus: BridgeStatus;
-  zIndex?: number;
-  cascadeIndex?: number;
-  attention?: boolean;
-  onFocus?: () => void;
   onClose: () => void;
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onUpdateCategory: (cat: Category) => Promise<void>;
@@ -34,10 +29,6 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   settings,
   categories,
   bridgeStatus,
-  zIndex,
-  cascadeIndex,
-  attention,
-  onFocus,
   onClose,
   onSaveSettings,
   onUpdateCategory,
@@ -103,18 +94,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   };
 
   return (
-    <FloatingWindow
-      title="NGUN-X Options"
-      icon={<SlidersHorizontal size={16} className="text-[#2BA1B9]" />}
-      width={650}
-      zIndex={zIndex}
-      cascadeIndex={cascadeIndex}
-      attention={attention}
-      onFocus={onFocus}
-      onClose={onClose}
-    >
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#094154]">
       {/* Tabs */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
+      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2.5">
           {[
             { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} /> },
             { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} /> },
@@ -448,6 +430,6 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             Save Options
           </button>
         </div>
-    </FloatingWindow>
+    </div>
   );
 };

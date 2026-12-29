@@ -6,8 +6,20 @@ export function CanCloseMainWindow() {
   return window['go']['controllers']['WindowController']['CanCloseMainWindow']();
 }
 
+export function CloseAllChildren() {
+  return window['go']['controllers']['WindowController']['CloseAllChildren']();
+}
+
 export function GetOpenWindowCount() {
   return window['go']['controllers']['WindowController']['GetOpenWindowCount']();
+}
+
+export function OpenChildWindow(arg1, arg2) {
+  return window['go']['controllers']['WindowController']['OpenChildWindow'](arg1, arg2);
+}
+
+export function SetBridgeAddressProvider(arg1) {
+  return window['go']['controllers']['WindowController']['SetBridgeAddressProvider'](arg1);
 }
 
 export function SetForceQuit(arg1) {

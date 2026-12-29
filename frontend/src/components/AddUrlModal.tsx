@@ -24,16 +24,11 @@ import type {
 } from '../types';
 import { formatBytes } from '../utils/format';
 import api from '../services/bridge';
-import { FloatingWindow } from './FloatingWindow';
 
 interface AddUrlModalProps {
   settings: AppSettings;
   categories: Category[];
   queues: Queue[];
-  zIndex?: number;
-  cascadeIndex?: number;
-  attention?: boolean;
-  onFocus?: () => void;
   onClose: () => void;
   onSubmit: (req: AddDownloadRequest) => Promise<void>;
 }
@@ -78,10 +73,6 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   settings,
   categories,
   queues,
-  zIndex,
-  cascadeIndex,
-  attention,
-  onFocus,
   onClose,
   onSubmit,
 }) => {
@@ -204,16 +195,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   };
 
   return (
-    <FloatingWindow
-      title="Add New Download"
-      icon={<Link2 size={16} className="text-[#2BA1B9]" />}
-      width={600}
-      zIndex={zIndex}
-      cascadeIndex={cascadeIndex}
-      attention={attention}
-      onFocus={onFocus}
-      onClose={onClose}
-    >
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#094154]">
       {/* Form Body */}
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
           {/* URL Input + Inspect */}
@@ -582,6 +564,6 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
             </button>
           </div>
         </div>
-    </FloatingWindow>
+    </div>
   );
 };

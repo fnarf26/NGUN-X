@@ -17,15 +17,10 @@ import {
 import type { CompletionAction, Download, ProgressSnapshot } from '../types';
 import { formatBytes, formatETA, formatSpeed } from '../utils/format';
 import { SegmentVisualizer } from './SegmentVisualizer';
-import { FloatingWindow } from './FloatingWindow';
 
 interface ProgressModalProps {
   download: Download;
   snapshot: ProgressSnapshot | null;
-  zIndex?: number;
-  cascadeIndex?: number;
-  attention?: boolean;
-  onFocus?: () => void;
   onClose: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -49,11 +44,7 @@ const SPEED_PRESETS = [
 export const ProgressModal: React.FC<ProgressModalProps> = ({
   download,
   snapshot,
-  zIndex,
-  cascadeIndex,
-  attention,
-  onFocus,
-  onClose,
+  onClose: _onClose,
   onPause,
   onResume,
   onCancel,
@@ -138,21 +129,22 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
   };
 
   return (
-    <FloatingWindow
-      width={660}
-      zIndex={zIndex}
-      cascadeIndex={cascadeIndex}
-      attention={attention}
-      onFocus={onFocus}
-      onClose={onClose}
-      closeTitle="Close progress window (download continues in background)"
-      icon={
-        <span className="inline-flex items-center rounded-lg bg-[#2BA1B9] px-2 py-0.5 text-xs font-bold text-white tabular-nums">
-          {progress.toFixed(1)}%
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#094154]">
+      {/* File summary banner */}
+      <div className="flex shrink-0 items-center justify-between border-b border-[#C1CCDF]/70 bg-[#094154] px-4 py-2.5 text-white">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="inline-flex items-center rounded-lg bg-[#2BA1B9] px-2 py-0.5 text-xs font-bold text-white tabular-nums">
+            {progress.toFixed(1)}%
+          </span>
+          <span className="truncate text-xs font-semibold" title={download.fileName}>
+            {download.fileName}
+          </span>
+        </div>
+        <span className="ml-3 shrink-0 text-[11px] text-white/75 tabular-nums">
+          {isActive ? formatSpeed(transferRate) : statusText || status}
         </span>
-      }
-      title={<span title={download.fileName}>{download.fileName}</span>}
-    >
+      </div>
+
       {/* IDM-Style Tabs: Download status | Speed Limiter | Options on completion */}
       <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
           {[
@@ -183,7 +175,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
         </div>
 
         {/* Tab Content */}
-        <div className="overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {activeTab === 'status' && (
             <div className="space-y-4">
               {/* Active URL Pill */}
@@ -555,6 +547,6 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
             </div>
           )}
         </div>
-    </FloatingWindow>
+    </div>
   );
 };

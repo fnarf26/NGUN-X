@@ -1,45 +1,21 @@
 import React from 'react';
 import { Cpu, Database, Globe } from 'lucide-react';
 import { AppLogo } from './AppLogo';
-import { FloatingWindow } from './FloatingWindow';
 
 interface AboutModalProps {
-  zIndex?: number;
-  cascadeIndex?: number;
-  attention?: boolean;
-  onFocus?: () => void;
   onClose: () => void;
 }
 
-export const AboutModal: React.FC<AboutModalProps> = ({
-  zIndex,
-  cascadeIndex,
-  attention,
-  onFocus,
-  onClose,
-}) => (
-  <FloatingWindow
-    title={
-      <span>
-        About NGUN<span className="text-[#2BA1B9]">-X</span>
-      </span>
-    }
-    icon={<AppLogo size={22} />}
-    width={440}
-    zIndex={zIndex}
-    cascadeIndex={cascadeIndex}
-    attention={attention}
-    onFocus={onFocus}
-    onClose={onClose}
-  >
+export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => (
+  <div className="flex h-screen w-screen flex-col justify-between overflow-hidden bg-white text-[#094154]">
     <div className="space-y-4 p-5 text-xs text-[#094154]">
-      <div className="flex items-center gap-3 rounded-xl border border-[#C1CCDF]/70 bg-[#F8FAFC] p-3">
-        <AppLogo size={42} />
+      <div className="flex items-center gap-3.5 rounded-xl bg-[#094154] p-4 text-white">
+        <AppLogo size={46} />
         <div>
-          <div className="text-sm font-bold tracking-wider text-[#094154]">
+          <div className="text-base font-bold tracking-wider">
             NGUN<span className="text-[#2BA1B9]">-X</span>
           </div>
-          <div className="text-[11px] text-[#094154]/65">
+          <div className="text-[11px] text-white/75">
             Cross-Platform Download Manager v1.0.0
           </div>
         </div>
@@ -67,16 +43,16 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           <div className="text-[10px] text-[#094154]/60">HTTP + WS :45890</div>
         </div>
       </div>
-
-      <div className="flex justify-end pt-1">
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-xl bg-[#094154] px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#2BA1B9]"
-        >
-          Close
-        </button>
-      </div>
     </div>
-  </FloatingWindow>
+
+    <div className="flex justify-end border-t border-[#C1CCDF]/75 bg-[#F8FAFC] px-5 py-3">
+      <button
+        type="button"
+        onClick={onClose}
+        className="rounded-xl bg-[#094154] px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#2BA1B9]"
+      >
+        Close
+      </button>
+    </div>
+  </div>
 );

@@ -1,12 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, AlertTriangle, X } from 'lucide-react';
 import type {
-  AddDownloadRequest,
   AppSettings,
   BridgeStatus,
   Category,
   CategorySummary,
-  CompletionAction,
   Download,
   ProgressSnapshot,
   Queue,
@@ -19,13 +17,7 @@ import { Toolbar } from '../components/Toolbar';
 import { Sidebar } from '../components/Sidebar';
 import { DownloadTable } from '../components/DownloadTable';
 import { StatusBar } from '../components/StatusBar';
-import { ProgressModal } from '../components/ProgressModal';
-import { AddUrlModal } from '../components/AddUrlModal';
-import { OptionsModal } from '../components/OptionsModal';
-import { SchedulerModal } from '../components/SchedulerModal';
 import { ContextMenu } from '../components/ContextMenu';
-import { AboutModal } from '../components/AboutModal';
-import { DeleteConfirmModal } from '../components/DeleteConfirmModal';
 
 const INITIAL_SETTINGS: AppSettings = {
   defaultSaveDir: '',
@@ -53,7 +45,6 @@ const INITIAL_BRIDGE: BridgeStatus = {
 
 export const MainPage: React.FC = () => {
   const [downloads, setDownloads] = useState<Download[]>([]);
-  const [snapshots, setSnapshots] = useState<Record<string, ProgressSnapshot>>({});
   const [categories, setCategories] = useState<Category[]>([]);
   const [summary, setSummary] = useState<CategorySummary>({
     allCount: 0,
@@ -72,38 +63,8 @@ export const MainPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showSidebar, setShowSidebar] = useState(true);
   const [showToolbarLabels, setShowToolbarLabels] = useState(true);
-
-  // Floating Windows State
-  const [progressModalIds, setProgressModalIds] = useState<string[]>([]);
-  const [showAddUrl, setShowAddUrl] = useState(false);
-  const [showOptions, setShowOptions] = useState(false);
-  const [showScheduler, setShowScheduler] = useState(false);
-  const [showAbout, setShowAbout] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [windowOrder, setWindowOrder] = useState<string[]>([]);
-  const [windowAttention, setWindowAttention] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; dl: Download } | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-
-  const focusWindow = useCallback((winKey: string) => {
-    setWindowOrder((prev) => [...prev.filter((k) => k !== winKey), winKey]);
-  }, []);
-
-  const getWindowZ = useCallback(
-    (winKey: string) => {
-      const idx = windowOrder.indexOf(winKey);
-      return idx >= 0 ? 50 + idx : 50;
-    },
-    [windowOrder]
-  );
-
-  const openWindowCount =
-    progressModalIds.length +
-    (showAddUrl ? 1 : 0) +
-    (showOptions ? 1 : 0) +
-    (showScheduler ? 1 : 0) +
-    (showAbout ? 1 : 0) +
-    (showDeleteConfirm ? 1 : 0);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -113,25 +74,8 @@ export const MainPage: React.FC = () => {
     setToasts((prev) => [...prev.slice(-3), { id, type, title, detail }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
+    }, 4500);
   }, []);
-
-  useEffect(() => {
-    api.window.setOpenCount(openWindowCount).catch(() => {});
-  }, [openWindowCount]);
-
-  const triggerCloseBlockedAlert = useCallback(
-    (count: number) => {
-      setWindowAttention(true);
-      setTimeout(() => setWindowAttention(false), 1600);
-      pushToast(
-        'warning',
-        'Tutup jendela aktif terlebih dahulu',
-        `Masih ada ${count} jendela terbuka. Tutup jendela tersebut sebelum menutup aplikasi utama.`
-      );
-    },
-    [pushToast]
-  );
 
   const refreshMetadata = useCallback(async () => {
     try {
@@ -161,6 +105,42 @@ export const MainPage: React.FC = () => {
     }
   }, [refreshMetadata, pushToast]);
 
+  // Spawn independent native OS child windows (outside the main window, minimizable)
+  const openAddUrlWindow = useCallback(() => {
+    api.window.openChild('add-url').catch((e) => pushToast('error', 'Cannot open window', String(e)));
+  }, [pushToast]);
+
+  const openOptionsWindow = useCallback(() => {
+    api.window.openChild('options').catch((e) => pushToast('error', 'Cannot open window', String(e)));
+  }, [pushToast]);
+
+  const openSchedulerWindow = useCallback(() => {
+    api.window.openChild('scheduler').catch((e) => pushToast('error', 'Cannot open window', String(e)));
+  }, [pushToast]);
+
+  const openAboutWindow = useCallback(() => {
+    api.window.openChild('about').catch((e) => pushToast('error', 'Cannot open window', String(e)));
+  }, [pushToast]);
+
+  const openProgressWindow = useCallback(
+    (dl: Download) => {
+      api.window
+        .openChild('progress', dl.id)
+        .catch((e) => pushToast('error', 'Cannot open progress window', String(e)));
+    },
+    [pushToast]
+  );
+
+  const openDeleteConfirmWindow = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      api.window
+        .openChild('delete-confirm', ids.join(','))
+        .catch((e) => pushToast('error', 'Cannot open delete window', String(e)));
+    },
+    [pushToast]
+  );
+
   // Initial load + Wails real-time event listeners
   useEffect(() => {
     loadAll();
@@ -170,7 +150,6 @@ export const MainPage: React.FC = () => {
     unsubs.push(
       api.events.on<ProgressSnapshot>('download:progress', (snap) => {
         if (!snap?.downloadId) return;
-        setSnapshots((prev) => ({ ...prev, [snap.downloadId]: snap }));
         setDownloads((prev) =>
           prev.map((d) =>
             d.id === snap.downloadId
@@ -197,6 +176,7 @@ export const MainPage: React.FC = () => {
       api.events.on<Download>('download:added', (dl) => {
         if (!dl?.id) return;
         setDownloads((prev) => [dl, ...prev.filter((x) => x.id !== dl.id)]);
+        setSelectedIds([dl.id]);
         refreshMetadata();
       })
     );
@@ -226,7 +206,6 @@ export const MainPage: React.FC = () => {
         if (!id) return;
         setDownloads((prev) => prev.filter((x) => x.id !== id));
         setSelectedIds((prev) => prev.filter((x) => x !== id));
-        setProgressModalIds((prev) => prev.filter((x) => x !== id));
         refreshMetadata();
       })
     );
@@ -252,7 +231,12 @@ export const MainPage: React.FC = () => {
 
     unsubs.push(
       api.events.on<{ openCount: number }>('window:close-blocked', (payload) => {
-        triggerCloseBlockedAlert(payload?.openCount || 1);
+        const count = payload?.openCount || 1;
+        pushToast(
+          'warning',
+          'Tutup window tambahan terlebih dahulu',
+          `Masih ada ${count} window yang terbuka. Tutup window tersebut sebelum menutup aplikasi utama.`
+        );
       })
     );
 
@@ -264,7 +248,7 @@ export const MainPage: React.FC = () => {
       unsubs.forEach((u) => u());
       clearInterval(statusPoll);
     };
-  }, [loadAll, refreshMetadata, pushToast, triggerCloseBlockedAlert]);
+  }, [loadAll, refreshMetadata, pushToast]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -274,38 +258,18 @@ export const MainPage: React.FC = () => {
         target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT';
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        setShowAddUrl(true);
-        focusWindow('add-url');
+        openAddUrlWindow();
       } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
-        setShowOptions(true);
-        focusWindow('options');
-      } else if (e.key === 'Delete' && !inInput && selectedIds.length > 0 && openWindowCount === 0) {
+        openOptionsWindow();
+      } else if (e.key === 'Delete' && !inInput && selectedIds.length > 0) {
         e.preventDefault();
-        setShowDeleteConfirm(true);
-        focusWindow('delete-confirm');
+        openDeleteConfirmWindow(selectedIds);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedIds, openWindowCount, focusWindow]);
-
-  // Load fresh chunk snapshot whenever a Progress Window is opened
-  const openProgressModal = useCallback(
-    async (dl: Download) => {
-      setProgressModalIds((prev) => (prev.includes(dl.id) ? prev : [...prev, dl.id]));
-      focusWindow(`progress-${dl.id}`);
-      try {
-        const snap = await api.downloads.getSnapshot(dl.id);
-        if (snap) {
-          setSnapshots((prev) => ({ ...prev, [dl.id]: snap }));
-        }
-      } catch {
-        // ignore
-      }
-    },
-    [focusWindow]
-  );
+  }, [selectedIds, openAddUrlWindow, openOptionsWindow, openDeleteConfirmWindow]);
 
   // Derived lists & telemetry
   const filteredDownloads = useMemo(() => {
@@ -401,19 +365,6 @@ export const MainPage: React.FC = () => {
     return queues[0]?.name || 'Main Download Queue';
   }, [activeFilter, queues]);
 
-  // Action Handlers
-  const handleAddDownload = async (req: AddDownloadRequest) => {
-    const created = await api.downloads.add(req);
-    setDownloads((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
-    setSelectedIds([created.id]);
-    refreshMetadata();
-    if (req.startImmediately && settingsRef.current.autoOpenProgressModal) {
-      openProgressModal(created);
-    } else if (!req.startImmediately) {
-      pushToast('info', 'Added to Queue', `${created.fileName} queued in ${created.queueName}`);
-    }
-  };
-
   const handleResumeSelected = async () => {
     for (const d of selectedDownloads) {
       if (d.status !== 'completed' && d.status !== 'downloading') {
@@ -421,7 +372,7 @@ export const MainPage: React.FC = () => {
       }
     }
     if (selectedDownloads.length === 1 && settings.autoOpenProgressModal) {
-      openProgressModal(selectedDownloads[0]);
+      openProgressWindow(selectedDownloads[0]);
     }
   };
 
@@ -436,18 +387,6 @@ export const MainPage: React.FC = () => {
   const handleStopAll = async () => {
     await api.downloads.stopAll();
     pushToast('info', 'All Downloads Paused', 'Progress saved safely to SQLite.');
-  };
-
-  const handleConfirmDelete = async (deleteFromDisk: boolean) => {
-    setShowDeleteConfirm(false);
-    if (selectedIds.length === 0) return;
-    try {
-      await api.downloads.removeMultiple(selectedIds, deleteFromDisk);
-      setSelectedIds([]);
-      pushToast('info', 'Download(s) Removed');
-    } catch (err: any) {
-      pushToast('error', 'Delete Failed', err?.message || String(err));
-    }
   };
 
   const handleDeleteCompleted = async () => {
@@ -498,38 +437,11 @@ export const MainPage: React.FC = () => {
     }
   };
 
-  const openAddUrlWindow = () => {
-    setShowAddUrl(true);
-    focusWindow('add-url');
-  };
-  const openOptionsWindow = () => {
-    setShowOptions(true);
-    focusWindow('options');
-  };
-  const openSchedulerWindow = () => {
-    setShowScheduler(true);
-    focusWindow('scheduler');
-  };
-  const openAboutWindow = () => {
-    setShowAbout(true);
-    focusWindow('about');
-  };
-  const openDeleteConfirmWindow = () => {
-    setShowDeleteConfirm(true);
-    focusWindow('delete-confirm');
-  };
-
-  const handleRequestQuit = () => {
-    if (openWindowCount > 0) {
-      triggerCloseBlockedAlert(openWindowCount);
-      return;
-    }
+  const handleRequestQuit = async () => {
+    const allowed = await api.window.canClose();
+    if (!allowed) return;
     api.quit();
   };
-
-  const progressDownloads = progressModalIds
-    .map((id) => downloads.find((d) => d.id === id))
-    .filter((d): d is Download => Boolean(d));
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8FAFC] text-[#094154]">
@@ -545,7 +457,7 @@ export const MainPage: React.FC = () => {
         onResume={handleResumeSelected}
         onStop={handleStopSelected}
         onStopAll={handleStopAll}
-        onDelete={() => selectedIds.length > 0 && openDeleteConfirmWindow()}
+        onDelete={() => openDeleteConfirmWindow(selectedIds)}
         onDeleteCompleted={handleDeleteCompleted}
         onOpenOptions={openOptionsWindow}
         onOpenScheduler={openSchedulerWindow}
@@ -567,7 +479,7 @@ export const MainPage: React.FC = () => {
         onResume={handleResumeSelected}
         onStop={handleStopSelected}
         onStopAll={handleStopAll}
-        onDelete={() => selectedIds.length > 0 && openDeleteConfirmWindow()}
+        onDelete={() => openDeleteConfirmWindow(selectedIds)}
         onDeleteCompleted={handleDeleteCompleted}
         onOptions={openOptionsWindow}
         onScheduler={openSchedulerWindow}
@@ -594,7 +506,7 @@ export const MainPage: React.FC = () => {
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSelectIds={setSelectedIds}
-          onOpenProgress={openProgressModal}
+          onOpenProgress={openProgressWindow}
           onOpenFile={handleOpenFile}
           onContextMenu={(e, dl) => {
             e.preventDefault();
@@ -614,118 +526,6 @@ export const MainPage: React.FC = () => {
         onOpenOptions={openOptionsWindow}
       />
 
-      {/* Draggable Download Progress Windows */}
-      {progressDownloads.map((dl, idx) => (
-        <ProgressModal
-          key={dl.id}
-          download={dl}
-          snapshot={snapshots[dl.id] ?? null}
-          zIndex={getWindowZ(`progress-${dl.id}`)}
-          cascadeIndex={idx}
-          attention={windowAttention}
-          onFocus={() => focusWindow(`progress-${dl.id}`)}
-          onClose={() => setProgressModalIds((prev) => prev.filter((x) => x !== dl.id))}
-          onPause={(id) => api.downloads.stop(id)}
-          onResume={(id) => api.downloads.resume(id)}
-          onCancel={async (id) => {
-            await api.downloads.stop(id);
-            setProgressModalIds((prev) => prev.filter((x) => x !== id));
-          }}
-          onOpenFile={(id) => api.downloads.openFile(id)}
-          onOpenFolder={(id) => api.downloads.openFolder(id)}
-          onUpdateSpeedLimit={(id, bps) => api.downloads.setSpeedLimit(id, bps)}
-          onUpdateCompletionAction={(id, action: CompletionAction) =>
-            api.downloads.setCompletionAction(id, action)
-          }
-        />
-      ))}
-
-      {/* Draggable Add URL Window */}
-      {showAddUrl && (
-        <AddUrlModal
-          settings={settings}
-          categories={categories}
-          queues={queues}
-          zIndex={getWindowZ('add-url')}
-          cascadeIndex={progressDownloads.length}
-          attention={windowAttention}
-          onFocus={() => focusWindow('add-url')}
-          onClose={() => setShowAddUrl(false)}
-          onSubmit={handleAddDownload}
-        />
-      )}
-
-      {/* Draggable Options Window */}
-      {showOptions && (
-        <OptionsModal
-          settings={settings}
-          categories={categories}
-          bridgeStatus={effectiveBridgeStatus}
-          zIndex={getWindowZ('options')}
-          cascadeIndex={progressDownloads.length + (showAddUrl ? 1 : 0)}
-          attention={windowAttention}
-          onFocus={() => focusWindow('options')}
-          onClose={() => setShowOptions(false)}
-          onSaveSettings={async (s) => {
-            await api.settings.save(s);
-            setSettings(s);
-            refreshMetadata();
-            pushToast('success', 'Options Saved');
-          }}
-          onUpdateCategory={async (cat) => {
-            await api.categories.update(cat);
-            refreshMetadata();
-          }}
-        />
-      )}
-
-      {/* Draggable Scheduler & Queues Window */}
-      {showScheduler && (
-        <SchedulerModal
-          queues={queues}
-          zIndex={getWindowZ('scheduler')}
-          cascadeIndex={progressDownloads.length + (showAddUrl ? 1 : 0) + (showOptions ? 1 : 0)}
-          attention={windowAttention}
-          onFocus={() => focusWindow('scheduler')}
-          onClose={() => setShowScheduler(false)}
-          onUpdateQueue={async (q) => {
-            await api.queues.update(q);
-            refreshMetadata();
-            pushToast('success', 'Schedule Updated', q.name);
-          }}
-          onCreateQueue={async (name, maxConcurrent) => {
-            await api.queues.create(name, maxConcurrent);
-            refreshMetadata();
-            pushToast('success', 'Queue Created', name);
-          }}
-          onStartQueue={handleStartQueue}
-          onStopQueue={handleStopQueue}
-        />
-      )}
-
-      {/* Draggable Delete Confirmation Window */}
-      {showDeleteConfirm && (
-        <DeleteConfirmModal
-          count={selectedIds.length}
-          singleName={selectedDownloads.length === 1 ? selectedDownloads[0].fileName : undefined}
-          zIndex={getWindowZ('delete-confirm')}
-          attention={windowAttention}
-          onFocus={() => focusWindow('delete-confirm')}
-          onClose={() => setShowDeleteConfirm(false)}
-          onConfirm={handleConfirmDelete}
-        />
-      )}
-
-      {/* Draggable About Window */}
-      {showAbout && (
-        <AboutModal
-          zIndex={getWindowZ('about')}
-          attention={windowAttention}
-          onFocus={() => focusWindow('about')}
-          onClose={() => setShowAbout(false)}
-        />
-      )}
-
       {/* Right-Click Context Menu */}
       {contextMenu && (
         <ContextMenu
@@ -733,7 +533,7 @@ export const MainPage: React.FC = () => {
           y={contextMenu.y}
           download={contextMenu.dl}
           onClose={() => setContextMenu(null)}
-          onOpenProgress={() => openProgressModal(contextMenu.dl)}
+          onOpenProgress={() => openProgressWindow(contextMenu.dl)}
           onResume={() => api.downloads.resume(contextMenu.dl.id)}
           onStop={() => api.downloads.stop(contextMenu.dl.id)}
           onOpenFile={() => handleOpenFile(contextMenu.dl)}
@@ -742,17 +542,17 @@ export const MainPage: React.FC = () => {
             navigator.clipboard?.writeText(contextMenu.dl.url);
             pushToast('info', 'URL Copied');
           }}
-          onDelete={openDeleteConfirmWindow}
+          onDelete={() => openDeleteConfirmWindow(selectedIds.length ? selectedIds : [contextMenu.dl.id])}
         />
       )}
 
       {/* Floating Toasts */}
       {toasts.length > 0 && (
-        <div className="fixed right-4 bottom-10 z-[999] flex flex-col gap-2">
+        <div className="fixed right-4 bottom-10 z-50 flex flex-col gap-2">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className="flex w-72 items-start gap-2.5 rounded-xl border border-[#C1CCDF] bg-white p-3 shadow-lg"
+              className="flex w-80 items-start gap-2.5 rounded-xl border border-[#C1CCDF] bg-white p-3 shadow-lg"
             >
               <span className="mt-0.5 shrink-0">
                 {t.type === 'success' && <CheckCircle2 size={16} className="text-[#2BA1B9]" />}
@@ -762,7 +562,7 @@ export const MainPage: React.FC = () => {
               </span>
               <div className="min-w-0 flex-1 text-xs">
                 <div className="font-bold text-[#094154]">{t.title}</div>
-                {t.detail && <div className="mt-0.5 truncate text-[#094154]/65">{t.detail}</div>}
+                {t.detail && <div className="mt-0.5 leading-snug text-[#094154]/70">{t.detail}</div>}
               </div>
               <button
                 type="button"

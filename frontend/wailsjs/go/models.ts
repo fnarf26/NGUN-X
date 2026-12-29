@@ -1,3 +1,28 @@
+export namespace controllers {
+	
+	export class ChildWindowConfig {
+	    isChild: boolean;
+	    mode: string;
+	    param: string;
+	    key: string;
+	    bridgeAddr: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChildWindowConfig(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.isChild = source["isChild"];
+	        this.mode = source["mode"];
+	        this.param = source["param"];
+	        this.key = source["key"];
+	        this.bridgeAddr = source["bridgeAddr"];
+	    }
+	}
+
+}
+
 export namespace models {
 	
 	export class CompletionAction {

@@ -29,6 +29,7 @@ interface AddUrlModalProps {
   settings: AppSettings;
   categories: Category[];
   queues: Queue[];
+  initialUrl?: string;
   onClose: () => void;
   onSubmit: (req: AddDownloadRequest) => Promise<void>;
 }
@@ -73,10 +74,11 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   settings,
   categories,
   queues,
+  initialUrl = '',
   onClose,
   onSubmit,
 }) => {
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState(initialUrl);
   const [fileName, setFileName] = useState('');
   const [saveDir, setSaveDir] = useState(settings.defaultSaveDir);
   const [category, setCategory] = useState('');

@@ -222,6 +222,7 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
           settings={settings}
           categories={categories}
           queues={queues}
+          initialUrl={config.param}
           onClose={closeSelf}
           onSubmit={async (req: AddDownloadRequest) => {
             const created = await api.downloads.add(req);

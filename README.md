@@ -72,9 +72,10 @@ NGUN-X/
 ├── bootstrap/              # App DI container, DB init, bridge & Wails lifecycle
 ├── config/                 # Default app, database, and downloader configuration
 ├── database/
-│   ├── migrations/         # Embedded SQL migrations (001..005)
+│   ├── migrations/         # Embedded SQL migrations (001..006)
 │   └── sqlite.go           # SQLite WAL setup & auto-migrator
 ├── docs/                   # Documentation & README assets
+├── extension/              # Browser Extension (Chrome MV3 & Firefox MV3 + shared src/)
 ├── routes/                 # Localhost HTTP/WebSocket bridge router (127.0.0.1:45890)
 ├── utils/                  # Byte/ETA formatters, filename sanitizer, category detector, OS opener
 ├── frontend/               # React + TypeScript + Tailwind CSS (Wails UI)

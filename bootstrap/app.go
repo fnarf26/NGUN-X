@@ -34,6 +34,7 @@ type Application struct {
 	CategoryController *controllers.CategoryController
 	SettingsController *controllers.SettingsController
 	QueueController    *controllers.QueueController
+	WindowController   *controllers.WindowController
 
 	// Localhost HTTP/WebSocket Bridge
 	Bridge *routes.BridgeServer
@@ -85,6 +86,7 @@ func Boot() (*Application, error) {
 	categoryCtrl := controllers.NewCategoryController(categoryRepo, downloadRepo)
 	settingsCtrl := controllers.NewSettingsController(settingRepo, speedLimiter, engine, events)
 	queueCtrl := controllers.NewQueueController(queueRepo, scheduler)
+	windowCtrl := controllers.NewWindowController(events)
 
 	// Localhost Bridge Server
 	bridgePort := settings.BridgePort
@@ -106,6 +108,7 @@ func Boot() (*Application, error) {
 		CategoryController: categoryCtrl,
 		SettingsController: settingsCtrl,
 		QueueController:    queueCtrl,
+		WindowController:   windowCtrl,
 		Bridge:             bridge,
 	}, nil
 }
@@ -120,10 +123,12 @@ func (a *Application) OnStartup(ctx context.Context) {
 	})
 
 	a.DownloadEngine.SetOnQuitRequest(func() {
+		a.WindowController.SetForceQuit(true)
 		runtime.Quit(ctx)
 	})
 
 	a.QueueScheduler.StartBackgroundLoop()
+	a.DownloadEngine.MediaTools().EnsureYtDlpAsync()
 
 	settings, err := a.SettingsController.GetSettings()
 	if err == nil && settings.BridgeEnabled {
@@ -133,6 +138,11 @@ func (a *Application) OnStartup(ctx context.Context) {
 			log.Printf("[NGUN-X] Localhost bridge listening on http://%s", a.Bridge.Address())
 		}
 	}
+}
+
+// OnBeforeClose prevents closing the main window while any floating/child window is still open.
+func (a *Application) OnBeforeClose(_ context.Context) bool {
+	return !a.WindowController.CanCloseMainWindow()
 }
 
 // OnShutdown cleanly pauses active downloads, flushes SQLite WAL, and stops background servers.

@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  X,
   Link2,
   FolderOpen,
   Search,
@@ -11,23 +10,78 @@ import {
   Loader2,
   ShieldCheck,
   ShieldAlert,
+  Film,
+  Music,
+  Sparkles,
 } from 'lucide-react';
-import type { AddDownloadRequest, AppSettings, Category, ProbeResult, Queue } from '../types';
+import type {
+  AddDownloadRequest,
+  AppSettings,
+  Category,
+  MediaFormat,
+  ProbeResult,
+  Queue,
+} from '../types';
 import { formatBytes } from '../utils/format';
 import api from '../services/bridge';
+import { FloatingWindow } from './FloatingWindow';
 
 interface AddUrlModalProps {
   settings: AppSettings;
   categories: Category[];
   queues: Queue[];
+  zIndex?: number;
+  cascadeIndex?: number;
+  attention?: boolean;
+  onFocus?: () => void;
   onClose: () => void;
   onSubmit: (req: AddDownloadRequest) => Promise<void>;
 }
+
+const isVideoPageUrl = (raw: string): boolean => {
+  const s = raw.trim().toLowerCase();
+  return (
+    s.includes('youtube.com/watch') ||
+    s.includes('youtu.be/') ||
+    s.includes('youtube.com/shorts/') ||
+    s.includes('music.youtube.com/watch') ||
+    s.includes('vimeo.com/') ||
+    s.includes('tiktok.com/') ||
+    s.includes('dailymotion.com/')
+  );
+};
+
+const formatDuration = (sec: number): string => {
+  if (!sec || sec <= 0) return '';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+};
+
+const pickDefaultFormat = (formats: MediaFormat[]): MediaFormat | null => {
+  if (!formats.length) return null;
+  for (const pref of ['720p', '1080p', '480p', '360p']) {
+    const found = formats.find((f) => f.hasVideo && f.hasAudio && f.quality.startsWith(pref));
+    if (found) return found;
+  }
+  const nearHD = formats.find((f) => {
+    if (!f.hasVideo || !f.hasAudio || !f.quality.endsWith('p')) return false;
+    const h = parseInt(f.quality.slice(0, -1), 10);
+    return h >= 600 && h <= 1150;
+  });
+  return nearHD ?? formats.find((f) => f.hasVideo && f.hasAudio) ?? formats[0];
+};
 
 export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   settings,
   categories,
   queues,
+  zIndex,
+  cascadeIndex,
+  attention,
+  onFocus,
   onClose,
   onSubmit,
 }) => {
@@ -45,25 +99,58 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
 
   const [probing, setProbing] = useState(false);
   const [probeInfo, setProbeInfo] = useState<ProbeResult | null>(null);
+  const [selectedFormatId, setSelectedFormatId] = useState<string>('');
   const [probeError, setProbeError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const lastAutoProbedRef = useRef<string>('');
 
-  const handleProbe = async () => {
-    const trimmed = url.trim();
+  const applySelectedFormat = (fmt: MediaFormat) => {
+    setSelectedFormatId(fmt.id);
+    setFileName(fmt.suggestedName);
+    setCategory(fmt.category || (fmt.hasVideo ? 'Video' : 'Music'));
+  };
+
+  const runProbe = async (targetUrl: string) => {
+    const trimmed = targetUrl.trim();
     if (!trimmed) return;
     setProbing(true);
     setProbeError('');
     try {
       const res = await api.downloads.probe(trimmed, cookies, userAgent, referer);
       setProbeInfo(res);
-      if (!fileName && res.fileName) setFileName(res.fileName);
-      if (!category && res.category) setCategory(res.category);
+      if (res.isMediaPage && res.media && res.media.formats?.length > 0) {
+        const best = pickDefaultFormat(res.media.formats);
+        if (best) {
+          applySelectedFormat(best);
+        }
+        if (!description && res.media.author) {
+          setDescription(`${res.media.platform} • ${res.media.author}`);
+        }
+      } else {
+        setSelectedFormatId('');
+        if (res.fileName) setFileName(res.fileName);
+        if (res.category) setCategory(res.category);
+      }
     } catch (err: any) {
+      setProbeInfo(null);
+      setSelectedFormatId('');
       setProbeError(err?.message || String(err));
     } finally {
       setProbing(false);
     }
   };
+
+  // Auto-detect video streams automatically when a YouTube/video link is pasted
+  useEffect(() => {
+    const trimmed = url.trim();
+    if (!trimmed || trimmed === lastAutoProbedRef.current) return;
+    if (!isVideoPageUrl(trimmed)) return;
+    const timer = setTimeout(() => {
+      lastAutoProbedRef.current = trimmed;
+      runProbe(trimmed);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [url]);
 
   const handleBrowse = async () => {
     try {
@@ -74,6 +161,12 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
     }
   };
 
+  const selectedMediaFormat: MediaFormat | null =
+    probeInfo?.isMediaPage && probeInfo.media?.formats
+      ? probeInfo.media.formats.find((f) => f.id === selectedFormatId) ??
+        pickDefaultFormat(probeInfo.media.formats)
+      : null;
+
   const submitDownload = async (startImmediately: boolean) => {
     const trimmed = url.trim();
     if (!trimmed) {
@@ -83,17 +176,23 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
     setSubmitting(true);
     setProbeError('');
     try {
+      const targetUrl = selectedMediaFormat ? selectedMediaFormat.url : trimmed;
+      const effectiveUA = userAgent.trim() || selectedMediaFormat?.userAgent || undefined;
+      const effectiveReferer = referer.trim() || selectedMediaFormat?.referer || undefined;
+
       await onSubmit({
-        url: trimmed,
-        fileName: fileName.trim() || undefined,
+        url: targetUrl,
+        audioUrl: selectedMediaFormat?.audioUrl || undefined,
+        audioSize: selectedMediaFormat?.audioSize || undefined,
+        fileName: fileName.trim() || selectedMediaFormat?.suggestedName || undefined,
         saveDir: saveDir.trim() || undefined,
-        category: category || undefined,
+        category: category || selectedMediaFormat?.category || undefined,
         queueName,
         connections,
         description: description.trim() || undefined,
         cookies: cookies.trim() || undefined,
-        userAgent: userAgent.trim() || undefined,
-        referer: referer.trim() || undefined,
+        userAgent: effectiveUA,
+        referer: effectiveReferer,
         startImmediately,
       });
       onClose();
@@ -105,56 +204,169 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#094154]/45 p-4 backdrop-blur-[2px]">
-      <div className="flex w-full max-w-[580px] flex-col overflow-hidden rounded-2xl border border-[#C1CCDF] bg-white shadow-2xl">
-        {/* Header */}
-        <div className="flex items-center justify-between bg-[#094154] px-5 py-3.5 text-white">
-          <div className="flex items-center gap-2">
-            <Link2 size={17} className="text-[#2BA1B9]" />
-            <h3 className="text-sm font-semibold">Add New Download</h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <X size={17} />
-          </button>
-        </div>
-
-        {/* Form Body */}
-        <div className="max-h-[75vh] space-y-4 overflow-y-auto p-5 text-xs">
-          {/* URL Input + Probe */}
+    <FloatingWindow
+      title="Add New Download"
+      icon={<Link2 size={16} className="text-[#2BA1B9]" />}
+      width={600}
+      zIndex={zIndex}
+      cascadeIndex={cascadeIndex}
+      attention={attention}
+      onFocus={onFocus}
+      onClose={onClose}
+    >
+      {/* Form Body */}
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+          {/* URL Input + Inspect */}
           <div className="space-y-1.5">
-            <label className="block font-semibold text-[#094154]">Download Address (URL)</label>
+            <label className="block font-semibold text-[#094154]">
+              Download Address (File URL or Video Page URL)
+            </label>
             <div className="flex gap-2">
               <input
                 type="url"
                 autoFocus
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleProbe()}
-                placeholder="https://example.com/archive.zip"
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  if (probeInfo && e.target.value.trim() !== probeInfo.url) {
+                    setProbeInfo(null);
+                    setSelectedFormatId('');
+                  }
+                }}
+                onKeyDown={(e) => e.key === 'Enter' && runProbe(url)}
+                placeholder="https://example.com/file.zip or https://www.youtube.com/watch?v=..."
                 className="flex-1 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] placeholder-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
               />
               <button
                 type="button"
                 disabled={probing || !url.trim()}
-                onClick={handleProbe}
+                onClick={() => runProbe(url)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3.5 py-2 font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:bg-[#2BA1B9]/10 disabled:opacity-45"
               >
-                {probing ? <Loader2 size={14} className="animate-spin text-[#2BA1B9]" /> : <Search size={14} className="text-[#2BA1B9]" />}
-                Inspect
+                {probing ? (
+                  <Loader2 size={14} className="animate-spin text-[#2BA1B9]" />
+                ) : (
+                  <Search size={14} className="text-[#2BA1B9]" />
+                )}
+                {probing ? 'Detecting...' : 'Inspect'}
               </button>
             </div>
           </div>
 
-          {/* Probe Metadata Banner */}
-          {probeInfo && (
+          {/* Detected Video / Media Selector Card */}
+          {probeInfo?.isMediaPage && probeInfo.media && (
+            <div className="space-y-3 rounded-xl border border-[#2BA1B9]/45 bg-gradient-to-br from-[#F8FAFC] to-[#2BA1B9]/8 p-3.5">
+              <div className="flex gap-3">
+                {probeInfo.media.thumbnailUrl ? (
+                  <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg bg-[#094154] ring-1 ring-[#C1CCDF]">
+                    <img
+                      src={probeInfo.media.thumbnailUrl}
+                      alt={probeInfo.media.title}
+                      className="h-full w-full object-cover"
+                    />
+                    {probeInfo.media.durationSeconds > 0 && (
+                      <span className="absolute right-1 bottom-1 rounded bg-[#094154]/85 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                        {formatDuration(probeInfo.media.durationSeconds)}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex h-16 w-20 shrink-0 items-center justify-center rounded-lg bg-[#094154] text-[#2BA1B9]">
+                    <Film size={24} />
+                  </div>
+                )}
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[#2BA1B9] px-2 py-0.5 text-[10px] font-bold text-white">
+                      <Sparkles size={10} />
+                      {probeInfo.media.platform} Video Detected
+                    </span>
+                    <span className="text-[10px] font-medium text-[#4D909D]">
+                      {probeInfo.media.formats.length} formats found
+                    </span>
+                  </div>
+                  <h4
+                    className="mt-1 line-clamp-2 text-xs font-bold leading-snug text-[#094154]"
+                    title={probeInfo.media.title}
+                  >
+                    {probeInfo.media.title}
+                  </h4>
+                  {probeInfo.media.author && (
+                    <p className="mt-0.5 truncate text-[11px] text-[#094154]/65">
+                      {probeInfo.media.author}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Quality / Stream Format Selector */}
+              <div className="space-y-1.5">
+                <label className="flex items-center justify-between text-[11px] font-semibold text-[#094154]">
+                  <span>Select Quality / Format</span>
+                  {selectedMediaFormat && (
+                    <span className="font-bold text-[#2BA1B9] tabular-nums">
+                      Est.{' '}
+                      {formatBytes(
+                        (selectedMediaFormat.fileSize || 0) + (selectedMediaFormat.audioSize || 0)
+                      )}
+                    </span>
+                  )}
+                </label>
+
+                <div className="grid max-h-36 grid-cols-1 gap-1.5 overflow-y-auto pr-1">
+                  {probeInfo.media.formats.map((fmt) => {
+                    const isSelected = selectedMediaFormat?.id === fmt.id;
+                    const totalEst = (fmt.fileSize || 0) + (fmt.audioSize || 0);
+                    return (
+                      <button
+                        key={fmt.id}
+                        type="button"
+                        onClick={() => applySelectedFormat(fmt)}
+                        className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left transition-all ${
+                          isSelected
+                            ? 'border-[#2BA1B9] bg-[#094154] text-white shadow-xs'
+                            : 'border-[#C1CCDF]/80 bg-white text-[#094154] hover:border-[#2BA1B9]/70 hover:bg-[#F8FAFC]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          {fmt.hasVideo ? (
+                            <Film
+                              size={13}
+                              className={isSelected ? 'text-[#2BA1B9]' : 'text-violet-600'}
+                            />
+                          ) : (
+                            <Music
+                              size={13}
+                              className={isSelected ? 'text-[#C5B095]' : 'text-[#2BA1B9]'}
+                            />
+                          )}
+                          <span className="truncate font-semibold">{fmt.label}</span>
+                        </span>
+                        <span
+                          className={`ml-2 shrink-0 text-[11px] font-semibold tabular-nums ${
+                            isSelected ? 'text-[#C1CCDF]' : 'text-[#094154]/70'
+                          }`}
+                        >
+                          {totalEst > 0 ? formatBytes(totalEst) : 'Stream'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Direct File Probe Metadata Banner */}
+          {probeInfo && !probeInfo.isMediaPage && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2BA1B9]/40 bg-[#2BA1B9]/8 px-3.5 py-2.5 text-[11px] text-[#094154]">
               <div className="flex items-center gap-3">
                 <span>
-                  Size: <strong className="tabular-nums">{probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : 'Unknown'}</strong>
+                  Size:{' '}
+                  <strong className="tabular-nums">
+                    {probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : 'Unknown'}
+                  </strong>
                 </span>
                 <span>
                   Category: <strong>{probeInfo.category}</strong>
@@ -188,7 +400,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 type="text"
                 value={fileName}
                 onChange={(e) => setFileName(e.target.value)}
-                placeholder="Auto-detected from server"
+                placeholder="Auto-detected from server or video title"
                 className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] placeholder-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
               />
             </div>
@@ -261,7 +473,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 max={32}
                 value={connections}
                 onChange={(e) => setConnections(Number(e.target.value))}
-                className="w-full accent-[#2BA1B9] mt-1.5"
+                className="mt-1.5 w-full accent-[#2BA1B9]"
               />
             </div>
           </div>
@@ -286,12 +498,18 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-[#094154]"
             >
               <span>Advanced Headers (Cookies, User-Agent, Referer)</span>
-              {showAdvanced ? <ChevronUp size={15} className="text-[#4D909D]" /> : <ChevronDown size={15} className="text-[#4D909D]" />}
+              {showAdvanced ? (
+                <ChevronUp size={15} className="text-[#4D909D]" />
+              ) : (
+                <ChevronDown size={15} className="text-[#4D909D]" />
+              )}
             </button>
             {showAdvanced && (
               <div className="space-y-2.5 border-t border-[#C1CCDF]/70 p-3.5">
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">Cookies</label>
+                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
+                    Cookies
+                  </label>
                   <input
                     type="text"
                     value={cookies}
@@ -301,7 +519,9 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">Referer</label>
+                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
+                    Referer
+                  </label>
                   <input
                     type="text"
                     value={referer}
@@ -311,7 +531,9 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">Custom User-Agent</label>
+                  <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
+                    Custom User-Agent
+                  </label>
                   <input
                     type="text"
                     value={userAgent}
@@ -329,7 +551,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
         <div className="flex items-center justify-between border-t border-[#C1CCDF]/75 bg-[#F8FAFC] px-5 py-3.5">
           <button
             type="button"
-            disabled={submitting || !url.trim()}
+            disabled={submitting || probing || !url.trim()}
             onClick={() => submitDownload(false)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-[#4D909D] hover:bg-[#C1CCDF]/20 disabled:opacity-45"
           >
@@ -347,16 +569,19 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
             </button>
             <button
               type="button"
-              disabled={submitting || !url.trim()}
+              disabled={submitting || probing || !url.trim()}
               onClick={() => submitDownload(true)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-5 py-2 text-xs font-semibold text-white shadow-sm shadow-[#2BA1B9]/25 transition-colors hover:bg-[#4D909D] disabled:opacity-45"
             >
-              {submitting ? <Loader2 size={14} className="animate-spin" /> : <DownloadIcon size={14} />}
+              {submitting ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <DownloadIcon size={14} />
+              )}
               Start Download
             </button>
           </div>
         </div>
-      </div>
-    </div>
+    </FloatingWindow>
   );
 };

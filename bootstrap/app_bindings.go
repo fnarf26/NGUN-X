@@ -15,6 +15,7 @@ type Application struct {
 	CategoryController *controllers.CategoryController
 	SettingsController *controllers.SettingsController
 	QueueController    *controllers.QueueController
+	WindowController   *controllers.WindowController
 }
 
 // Boot returns empty controller instances for Wails bindings reflection.
@@ -24,11 +25,15 @@ func Boot() (*Application, error) {
 		CategoryController: &controllers.CategoryController{},
 		SettingsController: &controllers.SettingsController{},
 		QueueController:    &controllers.QueueController{},
+		WindowController:   &controllers.WindowController{},
 	}, nil
 }
 
 // OnStartup is a no-op during bindings generation.
 func (a *Application) OnStartup(_ context.Context) {}
+
+// OnBeforeClose is a no-op during bindings generation.
+func (a *Application) OnBeforeClose(_ context.Context) bool { return false }
 
 // OnShutdown is a no-op during bindings generation.
 func (a *Application) OnShutdown(_ context.Context) {}

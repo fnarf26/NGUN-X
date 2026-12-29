@@ -235,7 +235,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
       </div>
 
       {/* Right: Live Aggregate Speed & Localhost Bridge Indicator */}
-      <div className="flex items-center gap-2.5 text-[11px]">
+      <div className="hidden sm:flex items-center gap-2.5 text-[11px] shrink-0">
         {bridgeStatus.totalTransferRate > 0 && (
           <div className="flex items-center gap-1.5 rounded-full bg-[#2BA1B9]/25 px-2.5 py-0.5 font-semibold text-white tabular-nums">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#2BA1B9]" />

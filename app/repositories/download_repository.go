@@ -29,14 +29,14 @@ func (r *DownloadRepository) Create(d *models.Download) error {
 
 	_, err := r.db.Exec(`
 		INSERT INTO downloads (
-			id, url, final_url, file_name, save_path, category, queue_name,
+			id, url, final_url, audio_url, audio_size, file_name, save_path, category, queue_name,
 			total_size, downloaded, status, status_text, resume_capable,
 			connections, speed_limit_bps, transfer_rate, time_left_sec,
 			description, headers_json, cookies, user_agent, referer,
 			completion_action, error_message, last_try_at, completed_at,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.URL, d.FinalURL, d.FileName, d.SavePath, d.Category, d.QueueName,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.URL, d.FinalURL, d.AudioURL, d.AudioSize, d.FileName, d.SavePath, d.Category, d.QueueName,
 		d.TotalSize, d.Downloaded, string(d.Status), d.StatusText, boolToInt(d.ResumeCapable),
 		d.Connections, d.SpeedLimitBPS, d.TransferRate, d.TimeLeftSec,
 		d.Description, d.HeadersJSON(), d.Cookies, d.UserAgent, d.Referer,
@@ -105,14 +105,14 @@ func (r *DownloadRepository) Update(d *models.Download) error {
 	d.UpdatedAt = time.Now().UTC()
 	_, err := r.db.Exec(`
 		UPDATE downloads SET
-			url = ?, final_url = ?, file_name = ?, save_path = ?, category = ?, queue_name = ?,
+			url = ?, final_url = ?, audio_url = ?, audio_size = ?, file_name = ?, save_path = ?, category = ?, queue_name = ?,
 			total_size = ?, downloaded = ?, status = ?, status_text = ?, resume_capable = ?,
 			connections = ?, speed_limit_bps = ?, transfer_rate = ?, time_left_sec = ?,
 			description = ?, headers_json = ?, cookies = ?, user_agent = ?, referer = ?,
 			completion_action = ?, error_message = ?, last_try_at = ?, completed_at = ?,
 			updated_at = ?
 		WHERE id = ?`,
-		d.URL, d.FinalURL, d.FileName, d.SavePath, d.Category, d.QueueName,
+		d.URL, d.FinalURL, d.AudioURL, d.AudioSize, d.FileName, d.SavePath, d.Category, d.QueueName,
 		d.TotalSize, d.Downloaded, string(d.Status), d.StatusText, boolToInt(d.ResumeCapable),
 		d.Connections, d.SpeedLimitBPS, d.TransferRate, d.TimeLeftSec,
 		d.Description, d.HeadersJSON(), d.Cookies, d.UserAgent, d.Referer,
@@ -220,7 +220,7 @@ func (r *DownloadRepository) GetSummary() (models.CategorySummary, error) {
 
 const selectDownloadCols = `
 	SELECT
-		id, url, final_url, file_name, save_path, category, queue_name,
+		id, url, final_url, audio_url, audio_size, file_name, save_path, category, queue_name,
 		total_size, downloaded, status, status_text, resume_capable,
 		connections, speed_limit_bps, transfer_rate, time_left_sec,
 		description, headers_json, cookies, user_agent, referer,
@@ -244,7 +244,7 @@ func scanDownload(s scanner) (*models.Download, error) {
 	)
 
 	err := s.Scan(
-		&d.ID, &d.URL, &d.FinalURL, &d.FileName, &d.SavePath, &d.Category, &d.QueueName,
+		&d.ID, &d.URL, &d.FinalURL, &d.AudioURL, &d.AudioSize, &d.FileName, &d.SavePath, &d.Category, &d.QueueName,
 		&d.TotalSize, &d.Downloaded, &status, &d.StatusText, &resumeInt,
 		&d.Connections, &d.SpeedLimitBPS, &d.TransferRate, &d.TimeLeftSec,
 		&d.Description, &headersJSON, &d.Cookies, &d.UserAgent, &d.Referer,

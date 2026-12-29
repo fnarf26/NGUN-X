@@ -81,6 +81,8 @@ export interface ProgressSnapshot {
 
 export interface AddDownloadRequest {
   url: string;
+  audioUrl?: string;
+  audioSize?: number;
   fileName?: string;
   saveDir?: string;
   category?: string;
@@ -96,6 +98,37 @@ export interface AddDownloadRequest {
   completionAction?: CompletionAction;
 }
 
+export interface MediaFormat {
+  id: string;
+  label: string;
+  quality: string;
+  container: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  url: string;
+  audioUrl?: string;
+  fileSize: number;
+  audioSize?: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  needsMux: boolean;
+  suggestedName: string;
+  category: string;
+  userAgent?: string;
+  referer?: string;
+}
+
+export interface MediaInfo {
+  platform: string;
+  title: string;
+  author: string;
+  durationSeconds: number;
+  thumbnailUrl: string;
+  sourceUrl: string;
+  extractor: string;
+  formats: MediaFormat[];
+}
+
 export interface ProbeResult {
   url: string;
   finalUrl: string;
@@ -105,6 +138,8 @@ export interface ProbeResult {
   resumeCapable: boolean;
   category: string;
   statusCode: number;
+  isMediaPage?: boolean;
+  media?: MediaInfo;
 }
 
 export interface Category {
@@ -161,6 +196,15 @@ export interface BridgeStatus {
   totalTransferRate: number;
   globalSpeedLimitOn: boolean;
   globalSpeedLimit: number;
+}
+
+export interface MediaToolStatus {
+  ytDlpReady: boolean;
+  ytDlpPath: string;
+  ytDlpDownloading: boolean;
+  ffmpegReady: boolean;
+  ffmpegPath: string;
+  lastError?: string;
 }
 
 export type SidebarFilter =

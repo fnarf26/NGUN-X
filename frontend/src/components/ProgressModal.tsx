@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  X,
   Pause,
   Play,
   ChevronsUp,
@@ -18,10 +17,15 @@ import {
 import type { CompletionAction, Download, ProgressSnapshot } from '../types';
 import { formatBytes, formatETA, formatSpeed } from '../utils/format';
 import { SegmentVisualizer } from './SegmentVisualizer';
+import { FloatingWindow } from './FloatingWindow';
 
 interface ProgressModalProps {
   download: Download;
   snapshot: ProgressSnapshot | null;
+  zIndex?: number;
+  cascadeIndex?: number;
+  attention?: boolean;
+  onFocus?: () => void;
   onClose: () => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -45,6 +49,10 @@ const SPEED_PRESETS = [
 export const ProgressModal: React.FC<ProgressModalProps> = ({
   download,
   snapshot,
+  zIndex,
+  cascadeIndex,
+  attention,
+  onFocus,
   onClose,
   onPause,
   onResume,
@@ -130,30 +138,23 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#094154]/40 p-4 backdrop-blur-[2px]">
-      <div className="flex w-full max-w-[660px] flex-col overflow-hidden rounded-2xl border border-[#C1CCDF] bg-white shadow-2xl">
-        {/* Modal Header */}
-        <div className="flex items-center justify-between bg-[#094154] px-5 py-3.5 text-white">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="inline-flex items-center rounded-lg bg-[#2BA1B9] px-2 py-0.5 text-xs font-bold text-white tabular-nums">
-              {progress.toFixed(1)}%
-            </span>
-            <h3 className="truncate text-sm font-semibold tracking-tight" title={download.fileName}>
-              {download.fileName}
-            </h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            title="Minimize to background (download continues)"
-            className="rounded-lg p-1 text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <X size={17} />
-          </button>
-        </div>
-
-        {/* IDM-Style Tabs: Download status | Speed Limiter | Options on completion */}
-        <div className="flex items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
+    <FloatingWindow
+      width={660}
+      zIndex={zIndex}
+      cascadeIndex={cascadeIndex}
+      attention={attention}
+      onFocus={onFocus}
+      onClose={onClose}
+      closeTitle="Close progress window (download continues in background)"
+      icon={
+        <span className="inline-flex items-center rounded-lg bg-[#2BA1B9] px-2 py-0.5 text-xs font-bold text-white tabular-nums">
+          {progress.toFixed(1)}%
+        </span>
+      }
+      title={<span title={download.fileName}>{download.fileName}</span>}
+    >
+      {/* IDM-Style Tabs: Download status | Speed Limiter | Options on completion */}
+      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
           {[
             { id: 'status' as ModalTab, label: 'Download status', icon: <Activity size={13} /> },
             { id: 'limiter' as ModalTab, label: 'Speed Limiter', icon: <Gauge size={13} /> },
@@ -182,7 +183,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
         </div>
 
         {/* Tab Content */}
-        <div className="p-5">
+        <div className="overflow-y-auto p-5">
           {activeTab === 'status' && (
             <div className="space-y-4">
               {/* Active URL Pill */}
@@ -554,7 +555,6 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </FloatingWindow>
   );
 };

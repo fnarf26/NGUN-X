@@ -20,6 +20,8 @@ export namespace models {
 	}
 	export class AddDownloadRequest {
 	    url: string;
+	    audioUrl?: string;
+	    audioSize?: number;
 	    fileName: string;
 	    saveDir: string;
 	    category: string;
@@ -41,6 +43,8 @@ export namespace models {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.url = source["url"];
+	        this.audioUrl = source["audioUrl"];
+	        this.audioSize = source["audioSize"];
 	        this.fileName = source["fileName"];
 	        this.saveDir = source["saveDir"];
 	        this.category = source["category"];
@@ -230,6 +234,8 @@ export namespace models {
 	    id: string;
 	    url: string;
 	    finalUrl: string;
+	    audioUrl?: string;
+	    audioSize?: number;
 	    fileName: string;
 	    savePath: string;
 	    category: string;
@@ -270,6 +276,8 @@ export namespace models {
 	        this.id = source["id"];
 	        this.url = source["url"];
 	        this.finalUrl = source["finalUrl"];
+	        this.audioUrl = source["audioUrl"];
+	        this.audioSize = source["audioSize"];
 	        this.fileName = source["fileName"];
 	        this.savePath = source["savePath"];
 	        this.category = source["category"];
@@ -316,6 +324,94 @@ export namespace models {
 		    return a;
 		}
 	}
+	export class MediaFormat {
+	    id: string;
+	    label: string;
+	    quality: string;
+	    container: string;
+	    videoCodec?: string;
+	    audioCodec?: string;
+	    url: string;
+	    audioUrl?: string;
+	    fileSize: number;
+	    audioSize?: number;
+	    hasVideo: boolean;
+	    hasAudio: boolean;
+	    needsMux: boolean;
+	    suggestedName: string;
+	    category: string;
+	    userAgent?: string;
+	    referer?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new MediaFormat(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.label = source["label"];
+	        this.quality = source["quality"];
+	        this.container = source["container"];
+	        this.videoCodec = source["videoCodec"];
+	        this.audioCodec = source["audioCodec"];
+	        this.url = source["url"];
+	        this.audioUrl = source["audioUrl"];
+	        this.fileSize = source["fileSize"];
+	        this.audioSize = source["audioSize"];
+	        this.hasVideo = source["hasVideo"];
+	        this.hasAudio = source["hasAudio"];
+	        this.needsMux = source["needsMux"];
+	        this.suggestedName = source["suggestedName"];
+	        this.category = source["category"];
+	        this.userAgent = source["userAgent"];
+	        this.referer = source["referer"];
+	    }
+	}
+	export class MediaInfo {
+	    platform: string;
+	    title: string;
+	    author: string;
+	    durationSeconds: number;
+	    thumbnailUrl: string;
+	    sourceUrl: string;
+	    extractor: string;
+	    formats: MediaFormat[];
+	
+	    static createFrom(source: any = {}) {
+	        return new MediaInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.platform = source["platform"];
+	        this.title = source["title"];
+	        this.author = source["author"];
+	        this.durationSeconds = source["durationSeconds"];
+	        this.thumbnailUrl = source["thumbnailUrl"];
+	        this.sourceUrl = source["sourceUrl"];
+	        this.extractor = source["extractor"];
+	        this.formats = this.convertValues(source["formats"], MediaFormat);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class ProbeResult {
 	    url: string;
 	    finalUrl: string;
@@ -325,6 +421,8 @@ export namespace models {
 	    resumeCapable: boolean;
 	    category: string;
 	    statusCode: number;
+	    isMediaPage: boolean;
+	    media?: MediaInfo;
 	
 	    static createFrom(source: any = {}) {
 	        return new ProbeResult(source);
@@ -340,7 +438,27 @@ export namespace models {
 	        this.resumeCapable = source["resumeCapable"];
 	        this.category = source["category"];
 	        this.statusCode = source["statusCode"];
+	        this.isMediaPage = source["isMediaPage"];
+	        this.media = this.convertValues(source["media"], MediaInfo);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ProgressSnapshot {
 	    downloadId: string;
@@ -444,6 +562,33 @@ export namespace models {
 		    }
 		    return a;
 		}
+	}
+
+}
+
+export namespace services {
+	
+	export class MediaToolStatus {
+	    ytDlpReady: boolean;
+	    ytDlpPath: string;
+	    ytDlpDownloading: boolean;
+	    ffmpegReady: boolean;
+	    ffmpegPath: string;
+	    lastError?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new MediaToolStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ytDlpReady = source["ytDlpReady"];
+	        this.ytDlpPath = source["ytDlpPath"];
+	        this.ytDlpDownloading = source["ytDlpDownloading"];
+	        this.ffmpegReady = source["ffmpegReady"];
+	        this.ffmpegPath = source["ffmpegPath"];
+	        this.lastError = source["lastError"];
+	    }
 	}
 
 }

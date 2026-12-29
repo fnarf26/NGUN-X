@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  X,
   SlidersHorizontal,
   FolderCog,
   Gauge,
@@ -9,14 +8,21 @@ import {
   Save,
   Copy,
   Check,
+  Film,
+  RefreshCw,
 } from 'lucide-react';
-import type { AppSettings, BridgeStatus, Category } from '../types';
+import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
 import api from '../services/bridge';
+import { FloatingWindow } from './FloatingWindow';
 
 interface OptionsModalProps {
   settings: AppSettings;
   categories: Category[];
   bridgeStatus: BridgeStatus;
+  zIndex?: number;
+  cascadeIndex?: number;
+  attention?: boolean;
+  onFocus?: () => void;
   onClose: () => void;
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onUpdateCategory: (cat: Category) => Promise<void>;
@@ -28,6 +34,10 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   settings,
   categories,
   bridgeStatus,
+  zIndex,
+  cascadeIndex,
+  attention,
+  onFocus,
   onClose,
   onSaveSettings,
   onUpdateCategory,
@@ -37,6 +47,24 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   const [catList, setCatList] = useState<Category[]>(categories.map((c) => ({ ...c })));
   const [saving, setSaving] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [mediaTools, setMediaTools] = useState<MediaToolStatus | null>(null);
+  const [updatingEngine, setUpdatingEngine] = useState(false);
+
+  useEffect(() => {
+    api.settings.mediaToolStatus().then(setMediaTools).catch(() => {});
+    const unsub = api.events.on<MediaToolStatus>('mediatool:status', setMediaTools);
+    return () => unsub();
+  }, []);
+
+  const handleEnsureEngine = async () => {
+    setUpdatingEngine(true);
+    try {
+      const st = await api.settings.ensureVideoEngine(Boolean(mediaTools?.ytDlpReady));
+      setMediaTools(st);
+    } finally {
+      setUpdatingEngine(false);
+    }
+  };
 
   const [limitKB, setLimitKB] = useState<string>(
     form.globalSpeedLimitBps > 0 ? String(Math.round(form.globalSpeedLimitBps / 1024)) : '2048'
@@ -75,25 +103,18 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#094154]/45 p-4 backdrop-blur-[2px]">
-      <div className="flex w-full max-w-[650px] flex-col overflow-hidden rounded-2xl border border-[#C1CCDF] bg-white shadow-2xl">
-        {/* Header */}
-        <div className="flex items-center justify-between bg-[#094154] px-5 py-3.5 text-white">
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal size={17} className="text-[#2BA1B9]" />
-            <h3 className="text-sm font-semibold">NGUN-X Options</h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <X size={17} />
-          </button>
-        </div>
-
-        {/* Tabs */}
-        <div className="flex items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
+    <FloatingWindow
+      title="NGUN-X Options"
+      icon={<SlidersHorizontal size={16} className="text-[#2BA1B9]" />}
+      width={650}
+      zIndex={zIndex}
+      cascadeIndex={cascadeIndex}
+      attention={attention}
+      onFocus={onFocus}
+      onClose={onClose}
+    >
+      {/* Tabs */}
+      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
           {[
             { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} /> },
             { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} /> },
@@ -117,7 +138,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="max-h-[65vh] overflow-y-auto p-5 text-xs">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
           {tab === 'general' && (
             <div className="space-y-4">
               <div className="space-y-1.5">
@@ -214,6 +235,43 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     Organize downloaded files into category subfolders (Compressed, Video, Music, etc.)
                   </span>
                 </label>
+              </div>
+
+              {/* Built-in Video Engine Status Card */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#C1CCDF]/85 bg-[#F8FAFC] p-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 font-bold text-[#094154]">
+                    <Film size={14} className="text-violet-600" />
+                    <span>Video Extractor Engine (YouTube &amp; 1000+ Sites)</span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        mediaTools?.ytDlpReady
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-[#C5B095]/40 text-[#094154]'
+                      }`}
+                    >
+                      {mediaTools?.ytDlpDownloading || updatingEngine
+                        ? 'Updating...'
+                        : mediaTools?.ytDlpReady
+                        ? 'Ready'
+                        : 'Auto-setup on first video'}
+                    </span>
+                  </div>
+                  <p className="mt-1 truncate text-[11px] text-[#094154]/65" title={mediaTools?.ytDlpPath}>
+                    {mediaTools?.ytDlpReady
+                      ? `Engine: ${mediaTools.ytDlpPath} • Muxer: ${mediaTools.ffmpegReady ? 'FFmpeg' : 'Built-in Go fMP4'}`
+                      : 'NGUN-X auto-provisions the video extractor into your user folder—no manual install needed.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={updatingEngine || mediaTools?.ytDlpDownloading}
+                  onClick={handleEnsureEngine}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:text-[#2BA1B9] disabled:opacity-50"
+                >
+                  <RefreshCw size={12} className={updatingEngine || mediaTools?.ytDlpDownloading ? 'animate-spin' : ''} />
+                  {mediaTools?.ytDlpReady ? 'Update' : 'Install Now'}
+                </button>
               </div>
             </div>
           )}
@@ -390,7 +448,6 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             Save Options
           </button>
         </div>
-      </div>
-    </div>
+    </FloatingWindow>
   );
 };

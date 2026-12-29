@@ -1,6 +1,9 @@
 package controllers
 
 import (
+	"context"
+	"time"
+
 	"ngun-x/app/models"
 	"ngun-x/app/repositories"
 	"ngun-x/app/services"
@@ -103,4 +106,23 @@ func (c *SettingsController) GetBridgeStatus() map[string]any {
 		"globalSpeedLimitOn": limitOn,
 		"globalSpeedLimit":   limitBPS,
 	}
+}
+
+// GetMediaToolStatus reports whether yt-dlp and ffmpeg are ready on this machine.
+func (c *SettingsController) GetMediaToolStatus() services.MediaToolStatus {
+	return c.engine.MediaTools().Status()
+}
+
+// EnsureVideoEngine installs or updates yt-dlp into NGUN-X's managed bin directory.
+func (c *SettingsController) EnsureVideoEngine(forceUpdate bool) (services.MediaToolStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	var err error
+	if forceUpdate {
+		_, err = c.engine.MediaTools().UpdateYtDlp(ctx)
+	} else {
+		_, err = c.engine.MediaTools().EnsureYtDlp(ctx)
+	}
+	return c.engine.MediaTools().Status(), err
 }

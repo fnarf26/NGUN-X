@@ -216,7 +216,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           </span>
         </div>
 
-        <div className="relative w-64">
+        <div className="relative w-36 sm:w-52 md:w-64">
           <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[#4D909D]" />
           <input
             type="text"

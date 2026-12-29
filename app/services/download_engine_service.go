@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -40,10 +41,13 @@ type DownloadEngineService struct {
 	chunkRepo     *repositories.ChunkRepository
 	categoryRepo  *repositories.CategoryRepository
 	settingRepo   *repositories.SettingRepository
-	speedLimiter  *SpeedLimiterService
-	assembler     *FileAssemblerService
-	worker        *ChunkWorkerService
-	events        *EventBus
+	speedLimiter   *SpeedLimiterService
+	assembler      *FileAssemblerService
+	worker         *ChunkWorkerService
+	mediaTools     *MediaToolService
+	mp4Muxer       *MP4MuxerService
+	mediaExtractor *MediaExtractorService
+	events         *EventBus
 	httpClient    *http.Client
 	probeClient   *http.Client
 
@@ -91,22 +95,33 @@ func NewDownloadEngineService(
 	}
 
 	worker := NewChunkWorkerService(httpClient, speedLimiter)
+	mediaTools := NewMediaToolService(appCfg.DataDir, events)
+	mp4Muxer := NewMP4MuxerService(mediaTools)
+	mediaExtractor := NewMediaExtractorService(probeClient, mp4Muxer, mediaTools)
 
 	return &DownloadEngineService{
-		appCfg:       appCfg,
-		dlCfg:        dlCfg,
-		downloadRepo: downloadRepo,
-		chunkRepo:    chunkRepo,
-		categoryRepo: categoryRepo,
-		settingRepo:  settingRepo,
-		speedLimiter: speedLimiter,
-		assembler:    assembler,
-		worker:       worker,
-		events:       events,
-		httpClient:   httpClient,
-		probeClient:  probeClient,
-		active:       make(map[string]*activeTask),
+		appCfg:         appCfg,
+		dlCfg:          dlCfg,
+		downloadRepo:   downloadRepo,
+		chunkRepo:      chunkRepo,
+		categoryRepo:   categoryRepo,
+		settingRepo:    settingRepo,
+		speedLimiter:   speedLimiter,
+		assembler:      assembler,
+		worker:         worker,
+		mediaTools:     mediaTools,
+		mp4Muxer:       mp4Muxer,
+		mediaExtractor: mediaExtractor,
+		events:         events,
+		httpClient:     httpClient,
+		probeClient:    probeClient,
+		active:         make(map[string]*activeTask),
 	}
+}
+
+// MediaTools exposes the MediaToolService for startup warm-up and status inspection.
+func (e *DownloadEngineService) MediaTools() *MediaToolService {
+	return e.mediaTools
 }
 
 // SetOnTaskFinished hooks the queue scheduler when any download completes/stops.
@@ -140,6 +155,27 @@ func (e *DownloadEngineService) ProbeURL(
 		userAgent = settings.UserAgent
 	}
 
+	// 1. Direct YouTube URL detection -> extract real video/audio streams instead of watch.html
+	if videoID, ok := e.mediaExtractor.IsYouTubeURL(rawURL); ok {
+		info, err := e.mediaExtractor.ExtractYouTube(ctx, rawURL, videoID, cookies)
+		if err != nil {
+			return nil, fmt.Errorf("detect YouTube video: %w", err)
+		}
+		best := PickBestFormat(info)
+		return &models.ProbeResult{
+			URL:           rawURL,
+			FinalURL:      best.URL,
+			FileName:      best.SuggestedName,
+			FileSize:      best.FileSize + best.AudioSize,
+			ContentType:   "video/" + best.Container,
+			ResumeCapable: true,
+			Category:      best.Category,
+			StatusCode:    http.StatusOK,
+			IsMediaPage:   true,
+			Media:         info,
+		}, nil
+	}
+
 	res, err := e.doHeadProbe(ctx, rawURL, headers, cookies, userAgent, referer)
 	// Fallback to GET bytes=0-0 when HEAD is disallowed, fails, or doesn't confirm size/ranges.
 	if err != nil || res.FileSize <= 0 || !res.ResumeCapable {
@@ -150,6 +186,27 @@ func (e *DownloadEngineService) ProbeURL(
 			}
 		}
 	}
+
+	// 2. If the URL serves an HTML webpage (or known video platform), inspect for embedded video streams
+	isHTML := err == nil && res != nil && strings.Contains(strings.ToLower(res.ContentType), "text/html")
+	if isHTML || isKnownVideoPlatform(rawURL) {
+		if info, mediaErr := e.mediaExtractor.ExtractFromHTML(ctx, rawURL, cookies, userAgent, referer); mediaErr == nil && info != nil && len(info.Formats) > 0 {
+			best := PickBestFormat(info)
+			return &models.ProbeResult{
+				URL:           rawURL,
+				FinalURL:      best.URL,
+				FileName:      best.SuggestedName,
+				FileSize:      best.FileSize + best.AudioSize,
+				ContentType:   "video/" + best.Container,
+				ResumeCapable: true,
+				Category:      best.Category,
+				StatusCode:    http.StatusOK,
+				IsMediaPage:   true,
+				Media:         info,
+			}, nil
+		}
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -277,22 +334,48 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		ua = settings.UserAgent
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
 
 	fileName := strings.TrimSpace(req.FileName)
 	finalURL := req.URL
+	audioURL := strings.TrimSpace(req.AudioURL)
+	audioSize := req.AudioSize
+	referer := strings.TrimSpace(req.Referer)
 	var totalSize int64
 	resumeCapable := false
 
 	if probeErr == nil && probe != nil {
-		finalURL = probe.FinalURL
-		totalSize = probe.FileSize
-		resumeCapable = probe.ResumeCapable
-		if fileName == "" {
-			fileName = probe.FileName
+		if probe.IsMediaPage && probe.Media != nil {
+			// User submitted a video page URL directly without pre-selecting a format
+			if best := PickBestFormat(probe.Media); best != nil {
+				finalURL = best.URL
+				audioURL = best.AudioURL
+				audioSize = best.AudioSize
+				totalSize = best.FileSize
+				resumeCapable = true
+				if fileName == "" {
+					fileName = best.SuggestedName
+				}
+				if req.UserAgent == "" && best.UserAgent != "" {
+					ua = best.UserAgent
+				}
+				if referer == "" && best.Referer != "" {
+					referer = best.Referer
+				}
+				if strings.TrimSpace(req.Category) == "" && best.Category != "" {
+					req.Category = best.Category
+				}
+			}
+		} else {
+			finalURL = probe.FinalURL
+			totalSize = probe.FileSize
+			resumeCapable = probe.ResumeCapable
+			if fileName == "" {
+				fileName = probe.FileName
+			}
 		}
 	}
 	if fileName == "" {
@@ -348,6 +431,8 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		ID:               uuid.NewString(),
 		URL:              req.URL,
 		FinalURL:         finalURL,
+		AudioURL:         audioURL,
+		AudioSize:        audioSize,
 		FileName:         uniqueName,
 		SavePath:         savePath,
 		Category:         category,
@@ -365,7 +450,7 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		Headers:          req.Headers,
 		Cookies:          req.Cookies,
 		UserAgent:        ua,
-		Referer:          req.Referer,
+		Referer:          referer,
 		CompletionAction: compAction,
 		LastTryAt:        &now,
 		CreatedAt:        now,
@@ -621,7 +706,7 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 		return
 	}
 
-	// All chunks finished! Finalize file atomically
+	// All chunks finished! Finalize file atomically (with optional video+audio muxing)
 	dl.Status = models.StatusAssembling
 	dl.StatusText = "Finalizing file..."
 	e.emitProgressSnapshot(dl, chunkSnaps)
@@ -631,10 +716,25 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 		dl.TotalSize = totalDownloaded
 	}
 
-	if err := e.assembler.Finalize(targetFile, expectedSize); err != nil {
-		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
-		e.failTask(dl, err)
-		return
+	if dl.AudioURL != "" {
+		if err := e.finalizeWithAudioMux(ctx, dl, targetFile, chunkSnaps); err != nil {
+			_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+			if ctx.Err() != nil {
+				dl.Status = models.StatusPaused
+				dl.StatusText = "Paused"
+				_ = e.downloadRepo.Update(dl)
+				e.events.Emit("download:updated", dl)
+				return
+			}
+			e.failTask(dl, err)
+			return
+		}
+	} else {
+		if err := e.assembler.Finalize(targetFile, expectedSize); err != nil {
+			_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
+			e.failTask(dl, err)
+			return
+		}
 	}
 
 	completedAt := time.Now().UTC()
@@ -934,6 +1034,100 @@ func (e *DownloadEngineService) executeCompletionActions(dl *models.Download) {
 	}
 }
 
+func (e *DownloadEngineService) finalizeWithAudioMux(
+	ctx context.Context,
+	dl *models.Download,
+	targetFile *TargetFile,
+	chunkSnaps []models.ChunkProgress,
+) error {
+	videoTempPath := targetFile.TempPath
+	if err := targetFile.Close(); err != nil {
+		return fmt.Errorf("close video temp file: %w", err)
+	}
+
+	audioTempPath := dl.SavePath + ".audio.m4a"
+	muxedTempPath := dl.SavePath + ".muxed.mp4"
+
+	dl.StatusText = "Downloading audio track..."
+	e.emitProgressSnapshot(dl, chunkSnaps)
+
+	if err := e.downloadAudioTrack(ctx, dl, audioTempPath); err != nil {
+		_ = os.Remove(audioTempPath)
+		return fmt.Errorf("download audio track: %w", err)
+	}
+
+	dl.StatusText = "Merging video & audio..."
+	e.emitProgressSnapshot(dl, chunkSnaps)
+
+	if err := e.mp4Muxer.Mux(videoTempPath, audioTempPath, muxedTempPath); err != nil {
+		_ = os.Remove(audioTempPath)
+		_ = os.Remove(muxedTempPath)
+		return fmt.Errorf("merge video and audio: %w", err)
+	}
+
+	_ = os.Remove(videoTempPath)
+	_ = os.Remove(audioTempPath)
+
+	if _, err := os.Stat(dl.SavePath); err == nil {
+		_ = os.Remove(dl.SavePath)
+	}
+	if err := os.Rename(muxedTempPath, dl.SavePath); err != nil {
+		return fmt.Errorf("finalize merged mp4: %w", err)
+	}
+
+	if info, err := os.Stat(dl.SavePath); err == nil {
+		dl.TotalSize = info.Size()
+	}
+	return nil
+}
+
+func (e *DownloadEngineService) downloadAudioTrack(ctx context.Context, dl *models.Download, destPath string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.AudioURL, nil)
+	if err != nil {
+		return err
+	}
+	applyRequestHeaders(req, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("audio stream HTTP %d", resp.StatusCode)
+	}
+
+	out, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	buf := make([]byte, 32*1024)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		capSize := e.speedLimiter.MaxReadSize(dl.ID, len(buf))
+		n, rerr := resp.Body.Read(buf[:capSize])
+		if n > 0 {
+			if err := e.speedLimiter.Wait(ctx, dl.ID, n); err != nil {
+				return err
+			}
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			return out.Sync()
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
 // StopDownload pauses an active download and waits until chunk progress is safely persisted.
 func (e *DownloadEngineService) StopDownload(id string) error {
 	e.mu.RLock()
@@ -989,6 +1183,8 @@ func (e *DownloadEngineService) DeleteDownload(id string, deleteFromDisk bool) e
 	}
 	if dl != nil {
 		_ = e.assembler.CleanupTemp(dl.SavePath)
+		_ = os.Remove(dl.SavePath + ".audio.m4a")
+		_ = os.Remove(dl.SavePath + ".muxed.mp4")
 		if deleteFromDisk && dl.SavePath != "" {
 			_ = os.Remove(dl.SavePath)
 		}

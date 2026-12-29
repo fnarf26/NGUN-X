@@ -1,0 +1,954 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"ngun-x/app/models"
+	"ngun-x/utils"
+)
+
+// MediaExtractorService detects and extracts downloadable video & audio streams
+// from YouTube (via InnerTube API or auto-provisioned yt-dlp), generic HTML5
+// webpages (<video>, og:video, JSON-LD), and other video platforms.
+type MediaExtractorService struct {
+	client     *http.Client
+	mp4Muxer   *MP4MuxerService
+	mediaTools *MediaToolService
+}
+
+// NewMediaExtractorService creates a MediaExtractorService.
+func NewMediaExtractorService(client *http.Client, muxer *MP4MuxerService, tools ...*MediaToolService) *MediaExtractorService {
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	var mt *MediaToolService
+	if len(tools) > 0 && tools[0] != nil {
+		mt = tools[0]
+	} else {
+		mt = NewMediaToolService("", nil)
+	}
+	return &MediaExtractorService{
+		client:     client,
+		mp4Muxer:   muxer,
+		mediaTools: mt,
+	}
+}
+
+// IsYouTubeURL parses standard watch, shorts, embed, live, music, and youtu.be URLs.
+func (s *MediaExtractorService) IsYouTubeURL(rawURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	host = strings.TrimPrefix(host, "m.")
+
+	switch host {
+	case "youtu.be":
+		id := strings.Trim(strings.Split(strings.TrimPrefix(u.Path, "/"), "/")[0], " ")
+		if isValidYouTubeID(id) {
+			return id, true
+		}
+	case "youtube.com", "music.youtube.com", "youtube-nocookie.com":
+		if v := u.Query().Get("v"); isValidYouTubeID(v) {
+			return v, true
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 2 && (parts[0] == "shorts" || parts[0] == "embed" || parts[0] == "live" || parts[0] == "v") {
+			if isValidYouTubeID(parts[1]) {
+				return parts[1], true
+			}
+		}
+	}
+	return "", false
+}
+
+func isValidYouTubeID(id string) bool {
+	if len(id) != 11 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// ExtractYouTube resolves downloadable video and audio streams for a YouTube URL.
+func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	// Prefer yt-dlp if installed on PATH or in <DataDir>/bin
+	if ytInfo, err := s.extractViaYtDlp(ctx, rawURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+		return ytInfo, nil
+	}
+
+	type ytClientProfile struct {
+		name      string
+		clientCtx map[string]any
+		userAgent string
+		clientID  string
+		version   string
+	}
+
+	profiles := []ytClientProfile{
+		{
+			name: "IOS",
+			clientCtx: map[string]any{
+				"clientName":    "IOS",
+				"clientVersion": "20.10.4",
+				"deviceMake":    "Apple",
+				"deviceModel":   "iPhone16,2",
+				"osName":        "iPhone",
+				"osVersion":     "18.3.2.22D82",
+				"hl":            "en",
+				"gl":            "US",
+			},
+			userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+			clientID:  "5",
+			version:   "20.10.4",
+		},
+		{
+			name: "ANDROID",
+			clientCtx: map[string]any{
+				"clientName":        "ANDROID",
+				"clientVersion":     "20.10.38",
+				"androidSdkVersion": 35,
+				"hl":                "en",
+				"gl":                "US",
+			},
+			userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+			clientID:  "3",
+			version:   "20.10.38",
+		},
+	}
+
+	var lastErr error
+	for _, prof := range profiles {
+		info, err := s.fetchInnerTube(ctx, rawURL, videoID, cookies, prof.clientCtx, prof.userAgent, prof.clientID, prof.version)
+		if err == nil && info != nil && len(info.Formats) > 0 {
+			return info, nil
+		}
+		lastErr = err
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w (tip: provide browser Cookies in Advanced Headers or install yt-dlp on PATH for full YouTube support)", lastErr)
+	}
+	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
+}
+
+type innerTubeResponse struct {
+	PlayabilityStatus struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	} `json:"playabilityStatus"`
+	VideoDetails struct {
+		VideoID       string `json:"videoId"`
+		Title         string `json:"title"`
+		LengthSeconds string `json:"lengthSeconds"`
+		Author        string `json:"author"`
+		Thumbnail     struct {
+			Thumbnails []struct {
+				URL    string `json:"url"`
+				Width  int    `json:"width"`
+				Height int    `json:"height"`
+			} `json:"thumbnails"`
+		} `json:"thumbnail"`
+	} `json:"videoDetails"`
+	StreamingData struct {
+		Formats         []innerTubeFormat `json:"formats"`
+		AdaptiveFormats []innerTubeFormat `json:"adaptiveFormats"`
+	} `json:"streamingData"`
+}
+
+type innerTubeFormat struct {
+	Itag          int    `json:"itag"`
+	URL           string `json:"url"`
+	MimeType      string `json:"mimeType"`
+	Bitrate       int64  `json:"bitrate"`
+	Width         int    `json:"width"`
+	Height        int    `json:"height"`
+	ContentLength string `json:"contentLength"`
+	QualityLabel  string `json:"qualityLabel"`
+	AudioQuality  string `json:"audioQuality"`
+	FPS           int    `json:"fps"`
+}
+
+func (s *MediaExtractorService) fetchInnerTube(
+	ctx context.Context,
+	rawURL, videoID, cookies string,
+	clientCtx map[string]any,
+	userAgent, clientID, clientVer string,
+) (*models.MediaInfo, error) {
+	bodyObj := map[string]any{
+		"videoId": videoID,
+		"context": map[string]any{
+			"client": clientCtx,
+		},
+	}
+	bodyBytes, err := json.Marshal(bodyObj)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		"https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+		bytes.NewReader(bodyBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("X-YouTube-Client-Name", clientID)
+	req.Header.Set("X-YouTube-Client-Version", clientVer)
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("YouTube InnerTube HTTP %d", resp.StatusCode)
+	}
+
+	var parsed innerTubeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("decode YouTube player response: %w", err)
+	}
+
+	if parsed.PlayabilityStatus.Status != "OK" {
+		reason := parsed.PlayabilityStatus.Reason
+		if reason == "" {
+			reason = parsed.PlayabilityStatus.Status
+		}
+		return nil, fmt.Errorf("YouTube video unavailable: %s", reason)
+	}
+
+	title := strings.TrimSpace(parsed.VideoDetails.Title)
+	if title == "" {
+		title = "youtube_" + videoID
+	}
+	safeTitle := utils.SanitizeFileName(title)
+	durSec, _ := strconv.Atoi(parsed.VideoDetails.LengthSeconds)
+
+	thumb := fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", videoID)
+	if n := len(parsed.VideoDetails.Thumbnail.Thumbnails); n > 0 {
+		thumb = parsed.VideoDetails.Thumbnail.Thumbnails[n-1].URL
+	}
+
+	// Find best AAC audio/mp4 stream (for pairing with adaptive MP4 video streams)
+	var bestMP4Audio *innerTubeFormat
+	var audioTracks []innerTubeFormat
+	for i := range parsed.StreamingData.AdaptiveFormats {
+		f := parsed.StreamingData.AdaptiveFormats[i]
+		if f.URL == "" {
+			continue
+		}
+		mimeLower := strings.ToLower(f.MimeType)
+		if strings.HasPrefix(mimeLower, "audio/mp4") {
+			audioTracks = append(audioTracks, f)
+			if bestMP4Audio == nil || f.Itag == 140 || (bestMP4Audio.Itag != 140 && f.Bitrate > bestMP4Audio.Bitrate) {
+				cp := f
+				bestMP4Audio = &cp
+			}
+		} else if strings.HasPrefix(mimeLower, "audio/webm") {
+			audioTracks = append(audioTracks, f)
+		}
+	}
+
+	formats := make([]models.MediaFormat, 0, 16)
+
+	// 1. Progressive combined streams (if returned by YouTube)
+	for _, f := range parsed.StreamingData.Formats {
+		if f.URL == "" {
+			continue
+		}
+		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
+		q := f.QualityLabel
+		if q == "" && f.Height > 0 {
+			q = fmt.Sprintf("%dp", f.Height)
+		}
+		formats = append(formats, models.MediaFormat{
+			ID:            fmt.Sprintf("prog-%d", f.Itag),
+			Label:         fmt.Sprintf("%s MP4 (Direct Video + Audio)", q),
+			Quality:       q,
+			Container:     "mp4",
+			VideoCodec:    extractCodec(f.MimeType),
+			URL:           f.URL,
+			FileSize:      sz,
+			HasVideo:      true,
+			HasAudio:      true,
+			NeedsMux:      false,
+			SuggestedName: fmt.Sprintf("%s [%s].mp4", safeTitle, q),
+			Category:      "Video",
+			UserAgent:     userAgent,
+		})
+	}
+
+	// 2. Adaptive MP4 video tracks paired with best AAC audio (pure-Go fMP4 muxed!)
+	// Group by height so we pick the most compatible codec per resolution (prefer H.264 avc1)
+	byHeight := make(map[int]innerTubeFormat)
+	for _, f := range parsed.StreamingData.AdaptiveFormats {
+		if f.URL == "" || f.Height <= 0 {
+			continue
+		}
+		mimeLower := strings.ToLower(f.MimeType)
+		if !strings.HasPrefix(mimeLower, "video/mp4") {
+			continue
+		}
+		existing, ok := byHeight[f.Height]
+		if !ok {
+			byHeight[f.Height] = f
+			continue
+		}
+		// Prefer H.264 (avc1) over AV1 (av01) for universal desktop/mobile playback
+		curIsAVC := strings.Contains(mimeLower, "avc1")
+		oldIsAVC := strings.Contains(strings.ToLower(existing.MimeType), "avc1")
+		if curIsAVC && !oldIsAVC {
+			byHeight[f.Height] = f
+		} else if curIsAVC == oldIsAVC && f.FPS > existing.FPS {
+			byHeight[f.Height] = f
+		}
+	}
+
+	heights := make([]int, 0, len(byHeight))
+	for h := range byHeight {
+		heights = append(heights, h)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(heights)))
+
+	var audioURL string
+	var audioSize int64
+	if bestMP4Audio != nil {
+		audioURL = bestMP4Audio.URL
+		audioSize, _ = strconv.ParseInt(bestMP4Audio.ContentLength, 10, 64)
+	}
+
+	for _, h := range heights {
+		f := byHeight[h]
+		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
+		q := f.QualityLabel
+		if q == "" {
+			q = fmt.Sprintf("%dp", h)
+		}
+		codec := shortVideoCodec(f.MimeType)
+		hasAudio := audioURL != ""
+		label := fmt.Sprintf("%s MP4 • %s", q, codec)
+		if hasAudio {
+			label += " (Video + Audio)"
+		} else {
+			label += " (Video Only)"
+		}
+
+		formats = append(formats, models.MediaFormat{
+			ID:            fmt.Sprintf("mp4-%d", f.Itag),
+			Label:         label,
+			Quality:       q,
+			Container:     "mp4",
+			VideoCodec:    codec,
+			AudioCodec:    "AAC",
+			URL:           f.URL,
+			AudioURL:      audioURL,
+			FileSize:      sz,
+			AudioSize:     audioSize,
+			HasVideo:      true,
+			HasAudio:      hasAudio,
+			NeedsMux:      hasAudio,
+			SuggestedName: fmt.Sprintf("%s [%s].mp4", safeTitle, q),
+			Category:      "Video",
+			UserAgent:     userAgent,
+		})
+	}
+
+	// 3. Audio-only tracks (M4A / WebM)
+	sort.Slice(audioTracks, func(i, j int) bool {
+		return audioTracks[i].Bitrate > audioTracks[j].Bitrate
+	})
+	seenAudio := make(map[string]bool)
+	for _, a := range audioTracks {
+		mimeLower := strings.ToLower(a.MimeType)
+		ext := "m4a"
+		codec := "AAC"
+		if strings.HasPrefix(mimeLower, "audio/webm") {
+			ext = "webm"
+			codec = "Opus"
+		}
+		kbps := a.Bitrate / 1000
+		dedupKey := fmt.Sprintf("%s-%d", ext, kbps/16)
+		if seenAudio[dedupKey] {
+			continue
+		}
+		seenAudio[dedupKey] = true
+
+		sz, _ := strconv.ParseInt(a.ContentLength, 10, 64)
+		formats = append(formats, models.MediaFormat{
+			ID:            fmt.Sprintf("audio-%d", a.Itag),
+			Label:         fmt.Sprintf("Audio Only • %s (%d kbps)", strings.ToUpper(ext), kbps),
+			Quality:       fmt.Sprintf("%d kbps", kbps),
+			Container:     ext,
+			AudioCodec:    codec,
+			URL:           a.URL,
+			FileSize:      sz,
+			HasVideo:      false,
+			HasAudio:      true,
+			NeedsMux:      false,
+			SuggestedName: fmt.Sprintf("%s.%s", safeTitle, ext),
+			Category:      "Music",
+			UserAgent:     userAgent,
+		})
+	}
+
+	if len(formats) == 0 {
+		return nil, fmt.Errorf("no direct media streams returned by YouTube")
+	}
+
+	return &models.MediaInfo{
+		Platform:        "YouTube",
+		Title:           title,
+		Author:          parsed.VideoDetails.Author,
+		DurationSeconds: durSec,
+		ThumbnailURL:    thumb,
+		SourceURL:       rawURL,
+		Extractor:       "youtube-innertube",
+		Formats:         formats,
+	}, nil
+}
+
+// ExtractFromHTML parses a generic HTML webpage to detect embedded video or audio streams.
+func (s *MediaExtractorService) ExtractFromHTML(
+	ctx context.Context,
+	rawURL, cookies, userAgent, referer string,
+) (*models.MediaInfo, error) {
+	// If yt-dlp is installed on the host and URL is a known video platform, try it first
+	if isKnownVideoPlatform(rawURL) {
+		if info, err := s.extractViaYtDlp(ctx, rawURL); err == nil && info != nil && len(info.Formats) > 0 {
+			return info, nil
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTML page HTTP %d", resp.StatusCode)
+	}
+
+	// Read up to 2 MB of HTML
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	page := string(bodyBytes)
+	baseURL := resp.Request.URL
+
+	title := extractMetaContent(page, "og:title")
+	if title == "" {
+		title = extractHTMLTitle(page)
+	}
+	if title == "" {
+		title = "web_video"
+	}
+	title = strings.TrimSpace(html.UnescapeString(title))
+	safeTitle := utils.SanitizeFileName(title)
+	thumb := resolveRelativeURL(baseURL, extractMetaContent(page, "og:image"))
+
+	candidates := collectHTMLMediaURLs(page, baseURL)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no embedded video found on page")
+	}
+
+	formats := make([]models.MediaFormat, 0, len(candidates))
+	for i, mediaURL := range candidates {
+		ext := detectMediaExt(mediaURL)
+		cat := "Video"
+		hasVideo := true
+		if ext == "mp3" || ext == "m4a" || ext == "wav" || ext == "ogg" || ext == "flac" {
+			cat = "Music"
+			hasVideo = false
+		}
+		fileName := utils.ExtractFileName(mediaURL, "")
+		if !strings.Contains(fileName, ".") {
+			fileName = fmt.Sprintf("%s.%s", safeTitle, ext)
+		}
+
+		// Quick HEAD check for size (best-effort, short timeout)
+		var size int64
+		if headCtx, cancel := context.WithTimeout(ctx, 4*time.Second); true {
+			if hreq, err := http.NewRequestWithContext(headCtx, http.MethodHead, mediaURL, nil); err == nil {
+				if userAgent != "" {
+					hreq.Header.Set("User-Agent", userAgent)
+				}
+				hreq.Header.Set("Referer", rawURL)
+				if hresp, err := s.client.Do(hreq); err == nil {
+					size = hresp.ContentLength
+					_ = hresp.Body.Close()
+				}
+			}
+			cancel()
+		}
+
+		label := fmt.Sprintf("Detected %s Stream #%d", strings.ToUpper(ext), i+1)
+		formats = append(formats, models.MediaFormat{
+			ID:            fmt.Sprintf("web-%d", i+1),
+			Label:         label,
+			Quality:       strings.ToUpper(ext),
+			Container:     ext,
+			URL:           mediaURL,
+			FileSize:      size,
+			HasVideo:      hasVideo,
+			HasAudio:      true,
+			NeedsMux:      false,
+			SuggestedName: fileName,
+			Category:      cat,
+			UserAgent:     userAgent,
+			Referer:       rawURL,
+		})
+	}
+
+	return &models.MediaInfo{
+		Platform:     baseURL.Hostname(),
+		Title:        title,
+		ThumbnailURL: thumb,
+		SourceURL:    rawURL,
+		Extractor:    "html5-detector",
+		Formats:      formats,
+	}, nil
+}
+
+func (s *MediaExtractorService) findOrProvisionYtDlp(ctx context.Context) string {
+	if s.mediaTools == nil {
+		return ""
+	}
+	if existing := s.mediaTools.FindYtDlp(); existing != "" {
+		return existing
+	}
+	// Auto-provision yt-dlp on first video URL on fresh PCs (when DataDir is configured)
+	if s.mediaTools.dataDir != "" {
+		if provisioned, err := s.mediaTools.EnsureYtDlp(ctx); err == nil {
+			return provisioned
+		}
+	}
+	return ""
+}
+
+// extractViaYtDlp invokes yt-dlp (auto-provisioning it if missing) to support YouTube + 1000+ video sites.
+func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL string) (*models.MediaInfo, error) {
+	bin := s.findOrProvisionYtDlp(ctx)
+	if bin == "" {
+		return nil, fmt.Errorf("yt-dlp not available")
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
+	hideConsoleWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+
+	type ytdlpFmt struct {
+		FormatID   string            `json:"format_id"`
+		URL        string            `json:"url"`
+		Ext        string            `json:"ext"`
+		Height     int               `json:"height"`
+		ABR        float64           `json:"abr"`
+		VCodec     string            `json:"vcodec"`
+		ACodec     string            `json:"acodec"`
+		Filesize   int64             `json:"filesize"`
+		FilesizeAp int64             `json:"filesize_approx"`
+		FormatNote string            `json:"format_note"`
+		Protocol   string            `json:"protocol"`
+		Headers    map[string]string `json:"http_headers"`
+	}
+	var doc struct {
+		Title     string     `json:"title"`
+		Uploader  string     `json:"uploader"`
+		Duration  float64    `json:"duration"`
+		Thumbnail string     `json:"thumbnail"`
+		Extractor string     `json:"extractor_key"`
+		Formats   []ytdlpFmt `json:"formats"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return nil, err
+	}
+
+	safeTitle := utils.SanitizeFileName(doc.Title)
+	if safeTitle == "" {
+		safeTitle = "video"
+	}
+
+	// Find best M4A/AAC audio stream for pairing with adaptive MP4 video streams
+	var bestAudio *ytdlpFmt
+	for i := range doc.Formats {
+		f := &doc.Formats[i]
+		if f.URL == "" || strings.Contains(f.Protocol, "m3u8") {
+			continue
+		}
+		hasV := f.VCodec != "" && f.VCodec != "none"
+		hasA := f.ACodec != "" && f.ACodec != "none"
+		if !hasV && hasA && (f.Ext == "m4a" || strings.HasPrefix(f.ACodec, "mp4a")) {
+			if bestAudio == nil || f.ABR > bestAudio.ABR {
+				bestAudio = f
+			}
+		}
+	}
+
+	formats := make([]models.MediaFormat, 0)
+	byHeight := make(map[int]ytdlpFmt)
+
+	for _, f := range doc.Formats {
+		if f.URL == "" || strings.Contains(f.Protocol, "m3u8") || f.Ext == "mhtml" {
+			continue
+		}
+		hasV := f.VCodec != "" && f.VCodec != "none"
+		hasA := f.ACodec != "" && f.ACodec != "none"
+		if !hasV && !hasA {
+			continue
+		}
+
+		sz := f.Filesize
+		if sz <= 0 {
+			sz = f.FilesizeAp
+		}
+		ua, ref := "", ""
+		if f.Headers != nil {
+			ua = f.Headers["User-Agent"]
+			ref = f.Headers["Referer"]
+		}
+
+		if hasV && hasA {
+			q := f.FormatNote
+			if f.Height > 0 {
+				q = fmt.Sprintf("%dp", f.Height)
+			}
+			formats = append(formats, models.MediaFormat{
+				ID:            "ytdlp-" + f.FormatID,
+				Label:         fmt.Sprintf("%s %s (Video + Audio)", q, strings.ToUpper(f.Ext)),
+				Quality:       q,
+				Container:     f.Ext,
+				URL:           f.URL,
+				FileSize:      sz,
+				HasVideo:      true,
+				HasAudio:      true,
+				SuggestedName: fmt.Sprintf("%s [%s].%s", safeTitle, q, f.Ext),
+				Category:      "Video",
+				UserAgent:     ua,
+				Referer:       ref,
+			})
+		} else if hasV && !hasA && f.Ext == "mp4" && f.Height > 0 {
+			existing, ok := byHeight[f.Height]
+			curAVC := strings.HasPrefix(strings.ToLower(f.VCodec), "avc")
+			oldAVC := strings.HasPrefix(strings.ToLower(existing.VCodec), "avc")
+			if !ok || (curAVC && !oldAVC) {
+				byHeight[f.Height] = f
+			}
+		} else if !hasV && hasA && (f.Ext == "m4a" || f.Ext == "mp3" || f.Ext == "webm") {
+			q := fmt.Sprintf("%d kbps", int(f.ABR))
+			formats = append(formats, models.MediaFormat{
+				ID:            "ytdlp-audio-" + f.FormatID,
+				Label:         fmt.Sprintf("Audio Only • %s (%s)", strings.ToUpper(f.Ext), q),
+				Quality:       q,
+				Container:     f.Ext,
+				URL:           f.URL,
+				FileSize:      sz,
+				HasVideo:      false,
+				HasAudio:      true,
+				SuggestedName: fmt.Sprintf("%s.%s", safeTitle, f.Ext),
+				Category:      "Music",
+				UserAgent:     ua,
+				Referer:       ref,
+			})
+		}
+	}
+
+	heights := make([]int, 0, len(byHeight))
+	for h := range byHeight {
+		heights = append(heights, h)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(heights)))
+
+	// Separate audio-only formats so Video+Audio formats appear first in UI
+	audioOnlyFormats := make([]models.MediaFormat, 0)
+	videoFormats := make([]models.MediaFormat, 0)
+	for _, f := range formats {
+		if f.HasVideo {
+			videoFormats = append(videoFormats, f)
+		} else {
+			audioOnlyFormats = append(audioOnlyFormats, f)
+		}
+	}
+
+	for _, h := range heights {
+		f := byHeight[h]
+		sz := f.Filesize
+		if sz <= 0 {
+			sz = f.FilesizeAp
+		}
+		var aURL string
+		var aSize int64
+		if bestAudio != nil {
+			aURL = bestAudio.URL
+			aSize = bestAudio.Filesize
+			if aSize <= 0 {
+				aSize = bestAudio.FilesizeAp
+			}
+		}
+		ua, ref := "", ""
+		if f.Headers != nil {
+			ua = f.Headers["User-Agent"]
+			ref = f.Headers["Referer"]
+		}
+		q := fmt.Sprintf("%dp", h)
+		label := fmt.Sprintf("%s MP4 (Video + Audio)", q)
+		if aURL == "" {
+			label = fmt.Sprintf("%s MP4 (Video Only)", q)
+		}
+		videoFormats = append(videoFormats, models.MediaFormat{
+			ID:            "ytdlp-mp4-" + f.FormatID,
+			Label:         label,
+			Quality:       q,
+			Container:     "mp4",
+			URL:           f.URL,
+			AudioURL:      aURL,
+			FileSize:      sz,
+			AudioSize:     aSize,
+			HasVideo:      true,
+			HasAudio:      aURL != "",
+			NeedsMux:      aURL != "",
+			SuggestedName: fmt.Sprintf("%s [%s].mp4", safeTitle, q),
+			Category:      "Video",
+			UserAgent:     ua,
+			Referer:       ref,
+		})
+	}
+
+	formats = append(videoFormats, audioOnlyFormats...)
+
+	if len(formats) == 0 {
+		return nil, fmt.Errorf("yt-dlp returned no direct formats")
+	}
+
+	return &models.MediaInfo{
+		Platform:        doc.Extractor,
+		Title:           doc.Title,
+		Author:          doc.Uploader,
+		DurationSeconds: int(doc.Duration),
+		ThumbnailURL:    doc.Thumbnail,
+		SourceURL:       rawURL,
+		Extractor:       "yt-dlp",
+		Formats:         formats,
+	}, nil
+}
+
+// PickBestFormat chooses a sensible default format (HD 720p-1080p MP4 with audio preferred).
+func PickBestFormat(info *models.MediaInfo) *models.MediaFormat {
+	if info == nil || len(info.Formats) == 0 {
+		return nil
+	}
+	for _, pref := range []string{"720p", "1080p", "480p", "360p"} {
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if f.HasVideo && f.HasAudio && strings.HasPrefix(f.Quality, pref) {
+				return f
+			}
+		}
+	}
+	// Handle ultrawide/cinema heights (e.g. 1012p, 676p) near 720p-1080p
+	for i := range info.Formats {
+		f := &info.Formats[i]
+		if f.HasVideo && f.HasAudio && strings.HasSuffix(f.Quality, "p") {
+			if h, err := strconv.Atoi(strings.TrimSuffix(f.Quality, "p")); err == nil && h >= 600 && h <= 1150 {
+				return f
+			}
+		}
+	}
+	for i := range info.Formats {
+		if info.Formats[i].HasVideo && info.Formats[i].HasAudio {
+			return &info.Formats[i]
+		}
+	}
+	return &info.Formats[0]
+}
+
+func isKnownVideoPlatform(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	known := []string{
+		"tiktok.com", "vimeo.com", "instagram.com", "facebook.com", "fb.watch",
+		"twitter.com", "x.com", "dailymotion.com", "twitch.tv", "bilibili.com",
+		"soundcloud.com", "reddit.com", "v.redd.it",
+	}
+	for _, k := range known {
+		if h == k || strings.HasSuffix(h, "."+k) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCodec(mimeType string) string {
+	idx := strings.Index(mimeType, `codecs="`)
+	if idx < 0 {
+		return ""
+	}
+	rest := mimeType[idx+len(`codecs="`):]
+	if end := strings.Index(rest, `"`); end >= 0 {
+		return rest[:end]
+	}
+	return ""
+}
+
+func shortVideoCodec(mimeType string) string {
+	lower := strings.ToLower(mimeType)
+	switch {
+	case strings.Contains(lower, "avc1"):
+		return "H.264"
+	case strings.Contains(lower, "av01"):
+		return "AV1"
+	case strings.Contains(lower, "vp9"), strings.Contains(lower, "vp09"):
+		return "VP9"
+	default:
+		return "MP4"
+	}
+}
+
+var (
+	reTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reMetaProp    = regexp.MustCompile(`(?is)<meta[^>]+(?:property|name)=["']([^"']+)["'][^>]+content=["']([^"']+)["']`)
+	reMetaRev     = regexp.MustCompile(`(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']([^"']+)["']`)
+	reVideoSrc    = regexp.MustCompile(`(?is)<(?:video|source)[^>]+src=["']([^"']+)["']`)
+	reDirectMedia = regexp.MustCompile(`(?i)https?:\\?/\\?/[^\s"'<>\\]+\.(?:mp4|webm|mkv|mov|m4a|mp3)(?:\?[^\s"'<>\\]*)?`)
+)
+
+func extractHTMLTitle(page string) string {
+	if m := reTitleTag.FindStringSubmatch(page); len(m) > 1 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func extractMetaContent(page, key string) string {
+	lowerKey := strings.ToLower(key)
+	for _, m := range reMetaProp.FindAllStringSubmatch(page, -1) {
+		if strings.ToLower(m[1]) == lowerKey {
+			return html.UnescapeString(strings.TrimSpace(m[2]))
+		}
+	}
+	for _, m := range reMetaRev.FindAllStringSubmatch(page, -1) {
+		if strings.ToLower(m[2]) == lowerKey {
+			return html.UnescapeString(strings.TrimSpace(m[1]))
+		}
+	}
+	return ""
+}
+
+func collectHTMLMediaURLs(page string, baseURL *url.URL) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		cleaned := strings.ReplaceAll(html.UnescapeString(strings.TrimSpace(raw)), `\/`, `/`)
+		if cleaned == "" || strings.HasPrefix(cleaned, "blob:") || strings.HasPrefix(cleaned, "data:") {
+			return
+		}
+		resolved := resolveRelativeURL(baseURL, cleaned)
+		if resolved == "" || seen[resolved] {
+			return
+		}
+		seen[resolved] = true
+		out = append(out, resolved)
+	}
+
+	for _, prop := range []string{"og:video:secure_url", "og:video:url", "og:video"} {
+		if v := extractMetaContent(page, prop); v != "" {
+			ext := detectMediaExt(v)
+			if ext != "" {
+				add(v)
+			}
+		}
+	}
+
+	for _, m := range reVideoSrc.FindAllStringSubmatch(page, -1) {
+		add(m[1])
+	}
+
+	for _, raw := range reDirectMedia.FindAllString(page, 20) {
+		add(raw)
+	}
+
+	if len(out) > 12 {
+		out = out[:12]
+	}
+	return out
+}
+
+func resolveRelativeURL(base *url.URL, ref string) string {
+	if ref == "" {
+		return ""
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	if base != nil {
+		return base.ResolveReference(u).String()
+	}
+	return u.String()
+}
+
+func detectMediaExt(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "mp4"
+	}
+	ext := strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
+	switch ext {
+	case "mp4", "webm", "mkv", "mov", "m4a", "mp3", "wav", "ogg", "flac":
+		return ext
+	default:
+		return "mp4"
+	}
+}

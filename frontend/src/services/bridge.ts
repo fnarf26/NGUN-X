@@ -6,6 +6,7 @@ import type {
   CategorySummary,
   CompletionAction,
   Download,
+  MediaToolStatus,
   ProbeResult,
   ProgressSnapshot,
   Queue,
@@ -47,6 +48,8 @@ declare global {
           SaveSettings(s: AppSettings): Promise<void>;
           SetGlobalSpeedLimit(enabled: boolean, limitBPS: number): Promise<void>;
           GetBridgeStatus(): Promise<BridgeStatus>;
+          GetMediaToolStatus(): Promise<MediaToolStatus>;
+          EnsureVideoEngine(forceUpdate: boolean): Promise<MediaToolStatus>;
         };
         QueueController?: {
           ListQueues(): Promise<Queue[]>;
@@ -55,6 +58,11 @@ declare global {
           DeleteQueue(name: string): Promise<void>;
           StartQueue(name: string): Promise<void>;
           StopQueue(name: string): Promise<void>;
+        };
+        WindowController?: {
+          SetOpenWindowCount(count: number): Promise<void>;
+          GetOpenWindowCount(): Promise<number>;
+          CanCloseMainWindow(): Promise<boolean>;
         };
       };
     };
@@ -216,6 +224,18 @@ const api = {
         globalSpeedLimit: 0,
       };
     },
+    async mediaToolStatus(): Promise<MediaToolStatus> {
+      if (window.go?.controllers?.SettingsController) {
+        return window.go.controllers.SettingsController.GetMediaToolStatus();
+      }
+      return { ytDlpReady: false, ytDlpPath: '', ytDlpDownloading: false, ffmpegReady: false, ffmpegPath: '' };
+    },
+    async ensureVideoEngine(forceUpdate = false): Promise<MediaToolStatus> {
+      if (window.go?.controllers?.SettingsController) {
+        return window.go.controllers.SettingsController.EnsureVideoEngine(forceUpdate);
+      }
+      return { ytDlpReady: false, ytDlpPath: '', ytDlpDownloading: false, ffmpegReady: false, ffmpegPath: '' };
+    },
   },
 
   queues: {
@@ -248,6 +268,18 @@ const api = {
         return window.runtime.EventsOn(eventName, (data: T) => handler(data));
       }
       return () => {};
+    },
+  },
+
+  window: {
+    async setOpenCount(count: number): Promise<void> {
+      await window.go?.controllers?.WindowController?.SetOpenWindowCount(count);
+    },
+    async canClose(): Promise<boolean> {
+      if (window.go?.controllers?.WindowController) {
+        return window.go.controllers.WindowController.CanCloseMainWindow();
+      }
+      return true;
     },
   },
 

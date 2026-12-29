@@ -1,9 +1,14 @@
 import React, { useState } from 'react';
-import { X, CalendarClock, Play, Square, Plus, Save } from 'lucide-react';
+import { CalendarClock, Play, Square, Plus, Save } from 'lucide-react';
 import type { Queue } from '../types';
+import { FloatingWindow } from './FloatingWindow';
 
 interface SchedulerModalProps {
   queues: Queue[];
+  zIndex?: number;
+  cascadeIndex?: number;
+  attention?: boolean;
+  onFocus?: () => void;
   onClose: () => void;
   onUpdateQueue: (q: Queue) => Promise<void>;
   onCreateQueue: (name: string, maxConcurrent: number) => Promise<void>;
@@ -13,6 +18,10 @@ interface SchedulerModalProps {
 
 export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   queues,
+  zIndex,
+  cascadeIndex,
+  attention,
+  onFocus,
   onClose,
   onUpdateQueue,
   onCreateQueue,
@@ -49,24 +58,17 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#094154]/45 p-4 backdrop-blur-[2px]">
-      <div className="flex w-full max-w-[620px] flex-col overflow-hidden rounded-2xl border border-[#C1CCDF] bg-white shadow-2xl">
-        {/* Header */}
-        <div className="flex items-center justify-between bg-[#094154] px-5 py-3.5 text-white">
-          <div className="flex items-center gap-2">
-            <CalendarClock size={17} className="text-[#2BA1B9]" />
-            <h3 className="text-sm font-semibold">Scheduler & Queue Manager</h3>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <X size={17} />
-          </button>
-        </div>
-
-        <div className="grid grid-cols-5 divide-x divide-[#C1CCDF]/70 text-xs">
+    <FloatingWindow
+      title="Scheduler & Queue Manager"
+      icon={<CalendarClock size={16} className="text-[#2BA1B9]" />}
+      width={620}
+      zIndex={zIndex}
+      cascadeIndex={cascadeIndex}
+      attention={attention}
+      onFocus={onFocus}
+      onClose={onClose}
+    >
+      <div className="grid min-h-0 flex-1 grid-cols-5 divide-x divide-[#C1CCDF]/70 overflow-y-auto text-xs">
           {/* Left Queue List */}
           <div className="col-span-2 flex flex-col bg-[#F8FAFC] p-3.5">
             <span className="mb-2 text-[10px] font-bold uppercase tracking-wider text-[#4D909D]">
@@ -220,7 +222,6 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
             <Save size={14} /> Apply Schedule
           </button>
         </div>
-      </div>
-    </div>
+    </FloatingWindow>
   );
 };

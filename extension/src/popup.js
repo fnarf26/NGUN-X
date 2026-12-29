@@ -92,6 +92,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!silent) showStatus('Detecting video & audio resolutions...');
       ext.runtime.sendMessage({ type: 'NGUNX_PROBE_PAGE', url: tabUrl, referer: tabUrl }, (resp) => {
         if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
+          const badge = document.getElementById('bridgeBadge');
+          const text = document.getElementById('bridgeText');
+          if (badge && text) {
+            badge.className = 'bridge-badge online';
+            text.textContent = 'Bridge :45890';
+          }
           showStatus(`${resp.result.media.formats.length} resolution(s) ready: ${resp.result.media.title}`);
           renderMedia(
             resp.result.media.formats.map((f) => ({
@@ -114,14 +120,15 @@ document.addEventListener('DOMContentLoaded', () => {
         text.textContent = 'Bridge :45890';
       } else {
         badge.className = 'bridge-badge offline';
-        text.textContent = 'Desktop Offline';
+        text.textContent = 'Auto-Launch';
       }
       const items = resp?.items || [];
       renderMedia(items, tabUrl);
 
-      // Auto-detect resolutions immediately on popup open for video pages or when empty
-      if (resp?.bridgeOnline && tabUrl && (/youtube\.com\/|youtu\.be\/|vimeo\.com\/|tiktok\.com\/|dailymotion\.com\/|soundcloud\.com\/|instagram\.com\/|facebook\.com\/|fb\.watch\/|x\.com\/|twitter\.com\/|twitch\.tv\/|bilibili\.com\//i.test(tabUrl) || items.length === 0)) {
-        inspectTab(items.length > 0);
+      // Auto-detect resolutions immediately on popup open for video pages (wakes NGUN-X hidden if needed)
+      const isVidPage = /youtube\.com\/|youtu\.be\/|vimeo\.com\/|tiktok\.com\/|dailymotion\.com\/|soundcloud\.com\/|instagram\.com\/|facebook\.com\/|fb\.watch\/|x\.com\/|twitter\.com\/|twitch\.tv\/|bilibili\.com\//i.test(tabUrl);
+      if (tabUrl && (isVidPage || (resp?.bridgeOnline && items.length === 0))) {
+        inspectTab(!isVidPage && items.length > 0);
       }
     });
 

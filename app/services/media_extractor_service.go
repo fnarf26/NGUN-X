@@ -92,6 +92,19 @@ func isValidYouTubeID(id string) bool {
 
 // ExtractYouTube resolves downloadable video and audio streams for a YouTube URL.
 func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	return s.ExtractYouTubeMode(ctx, rawURL, videoID, cookies, true)
+}
+
+// ExtractYouTubeMode resolves YouTube streams. Preferring yt-dlp (-4) avoids YouTube's
+// InnerTube IOS/ANDROID HTTP 403 restriction on mid-file Range chunks and pause/resume.
+func (s *MediaExtractorService) ExtractYouTubeMode(ctx context.Context, rawURL, videoID, cookies string, preferYtDlp bool) (*models.MediaInfo, error) {
+	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
+	if preferYtDlp {
+		if ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+			return ytInfo, nil
+		}
+	}
+
 	type ytClientProfile struct {
 		name      string
 		clientCtx map[string]any
@@ -145,11 +158,12 @@ func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, vide
 	}
 
 	// Fallback to yt-dlp for age-restricted / ciphered streams
-	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
-	if ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
-		return ytInfo, nil
-	} else if err != nil && lastErr == nil {
-		lastErr = err
+	if !preferYtDlp {
+		if ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+			return ytInfo, nil
+		} else if err != nil && lastErr == nil {
+			lastErr = err
+		}
 	}
 
 	if lastErr != nil {
@@ -310,6 +324,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			SuggestedName: fmt.Sprintf("%s [%s].mp4", safeTitle, q),
 			Category:      "Video",
 			UserAgent:     userAgent,
+			Referer:       rawURL,
 		})
 	}
 
@@ -385,6 +400,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			SuggestedName: fmt.Sprintf("%s [%s].mp4", safeTitle, q),
 			Category:      "Video",
 			UserAgent:     userAgent,
+			Referer:       rawURL,
 		})
 	}
 
@@ -423,6 +439,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			SuggestedName: fmt.Sprintf("%s.%s", safeTitle, ext),
 			Category:      "Music",
 			UserAgent:     userAgent,
+			Referer:       rawURL,
 		})
 	}
 
@@ -596,11 +613,18 @@ func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL stri
 	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, bin, "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
+	// Use -4 (--force-ipv4) to avoid 20s+ IPv6 stalls on dual-stack ISP networks
+	cmd := exec.CommandContext(cmdCtx, bin, "-4", "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
 	hideConsoleWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		// Fallback without -4 for IPv6-only networks
+		cmd2 := exec.CommandContext(cmdCtx, bin, "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
+		hideConsoleWindow(cmd2)
+		out, err = cmd2.Output()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	type ytdlpFmt struct {
@@ -673,6 +697,9 @@ func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL stri
 			ref = f.Headers["Referer"]
 		}
 
+		if ref == "" {
+			ref = rawURL
+		}
 		if hasV && hasA {
 			q := f.FormatNote
 			if f.Height > 0 {
@@ -750,10 +777,12 @@ func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL stri
 				aSize = bestAudio.FilesizeAp
 			}
 		}
-		ua, ref := "", ""
+		ua, ref := "", rawURL
 		if f.Headers != nil {
 			ua = f.Headers["User-Agent"]
-			ref = f.Headers["Referer"]
+			if r := f.Headers["Referer"]; r != "" {
+				ref = r
+			}
 		}
 		q := fmt.Sprintf("%dp", h)
 		label := fmt.Sprintf("%s MP4 (Video + Audio)", q)

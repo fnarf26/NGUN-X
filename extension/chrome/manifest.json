@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "NGUN-X Download Manager Integration",
   "version": "1.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtaNHvdk++7t9p0GaFJq90ZefODMEVeuovrhkO4eZu18LK0yKHwKKfIM94kGnVXN+OOLQlDI/iLBE5Y/mDRKkQEmY2Vdkc+igkaPhv4TnPn+TPqx9eqeueI9H8QlhZF7fY7jy4zL7MEDMvMcf441fR/ihBC5QjGJGlXBjCibTFwTuZz92dMLQoDJ6ba9AAH8rpWyY5B0OGqfEhWseyGizvhqDb1EnADiSoMflNfq3Q80P9oH+jTrHDxEx1luEg/pJygmkEZHJqAgZnO7PWHF6JowaslGM8t6WWJNsUhDPKZ/9Csarx8FZJAq814sN5vyr6bscV4rECBvQl+ldngyCEQIDAQAB",
   "description": "Detects video & music streams on web pages with a minimalist NGUN-X floating download bar and sends downloads with cookies to NGUN-X Desktop.",
   "icons": {
     "16": "icons/icon16.png",
@@ -14,7 +15,8 @@
     "cookies",
     "tabs",
     "storage",
-    "activeTab"
+    "activeTab",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>",

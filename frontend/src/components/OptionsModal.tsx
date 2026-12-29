@@ -10,6 +10,10 @@ import {
   Check,
   Film,
   RefreshCw,
+  FileArchive,
+  FileText,
+  Music,
+  Cpu,
 } from 'lucide-react';
 import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
 import api from '../services/bridge';
@@ -95,13 +99,14 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#094154]">
-      {/* Tabs */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2.5">
+      {/* Tabs (directly under OS titlebar so no duplicate dark header stacks) */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2.5">
+        <div className="flex items-center gap-1">
           {[
-            { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} /> },
-            { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} /> },
-            { id: 'speed' as OptionsTab, label: 'Speed Limiter', icon: <Gauge size={13} /> },
-            { id: 'bridge' as OptionsTab, label: 'Localhost Bridge', icon: <Radio size={13} /> },
+            { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} />, accent: 'border-[#2BA1B9]', iconCls: 'text-[#2BA1B9]' },
+            { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} />, accent: 'border-[#8C6839]', iconCls: 'text-[#8C6839]' },
+            { id: 'speed' as OptionsTab, label: 'Speed Limiter', icon: <Gauge size={13} />, accent: 'border-amber-600', iconCls: 'text-amber-600' },
+            { id: 'bridge' as OptionsTab, label: 'Localhost Bridge', icon: <Radio size={13} />, accent: 'border-emerald-600', iconCls: 'text-emerald-600' },
           ].map((t) => (
             <button
               key={t.id}
@@ -109,35 +114,36 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               onClick={() => setTab(t.id)}
               className={`flex items-center gap-1.5 rounded-t-lg border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
                 tab === t.id
-                  ? 'border-[#2BA1B9] bg-white text-[#094154]'
+                  ? `${t.accent} bg-white text-[#094154]`
                   : 'border-transparent text-[#094154]/60 hover:bg-[#C1CCDF]/25 hover:text-[#094154]'
               }`}
             >
-              <span className={tab === t.id ? 'text-[#2BA1B9]' : 'text-[#4D909D]'}>{t.icon}</span>
+              <span className={tab === t.id ? t.iconCls : 'text-[#094154]/45'}>{t.icon}</span>
               {t.label}
             </button>
           ))}
         </div>
+      </div>
 
         {/* Content */}
         <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
           {tab === 'general' && (
             <div className="space-y-4">
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 rounded-xl border border-[#C1CCDF]/70 bg-[#F8FAFC]/70 p-3.5">
                 <label className="block font-semibold text-[#094154]">Default Download Directory</label>
                 <div className="flex gap-2">
                   <input
                     type="text"
                     value={form.defaultSaveDir}
                     onChange={(e) => setForm({ ...form, defaultSaveDir: e.target.value })}
-                    className="flex-1 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                    className="flex-1 rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
                   />
                   <button
                     type="button"
                     onClick={handleBrowse}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3 py-2 font-semibold text-[#094154] hover:border-[#2BA1B9]"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5B095]/75 bg-[#C5B095]/15 px-3 py-2 font-semibold text-[#094154] transition-colors hover:bg-[#C5B095]/30"
                   >
-                    <FolderOpen size={14} className="text-[#4D909D]" /> Browse
+                    <FolderOpen size={14} className="text-[#8C6839]" /> Browse
                   </button>
                 </div>
               </div>
@@ -148,7 +154,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   <select
                     value={form.defaultConnections}
                     onChange={(e) => setForm({ ...form, defaultConnections: Number(e.target.value) })}
-                    className="w-full rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                    className="w-full rounded-xl border border-[#2BA1B9]/40 bg-white px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
                   >
                     {[1, 2, 4, 8, 12, 16, 24, 32].map((n) => (
                       <option key={n} value={n}>
@@ -166,7 +172,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     max={16}
                     value={form.maxConcurrentDownloads}
                     onChange={(e) => setForm({ ...form, maxConcurrentDownloads: Number(e.target.value) })}
-                    className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                    className="w-full rounded-xl border border-[#C5B095]/75 bg-white px-3 py-2 text-xs font-semibold text-[#7A572C] focus:border-[#8C6839] focus:outline-none"
                   />
                 </div>
 
@@ -178,7 +184,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     max={10}
                     value={form.maxRetries}
                     onChange={(e) => setForm({ ...form, maxRetries: Number(e.target.value) })}
-                    className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                    className="w-full rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
                   />
                 </div>
               </div>
@@ -220,16 +226,18 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               </div>
 
               {/* Built-in Video Engine Status Card */}
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#C1CCDF]/85 bg-[#F8FAFC] p-3.5">
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-200/80 bg-gradient-to-r from-[#F8FAFC] to-violet-50/45 p-3.5">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 font-bold text-[#094154]">
-                    <Film size={14} className="text-violet-600" />
+                    <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-violet-100 text-violet-600">
+                      <Film size={13} />
+                    </span>
                     <span>Video Extractor Engine (YouTube &amp; 1000+ Sites)</span>
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                         mediaTools?.ytDlpReady
                           ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-[#C5B095]/40 text-[#094154]'
+                          : 'bg-[#C5B095]/40 text-[#7A572C]'
                       }`}
                     >
                       {mediaTools?.ytDlpDownloading || updatingEngine
@@ -249,7 +257,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   type="button"
                   disabled={updatingEngine || mediaTools?.ytDlpDownloading}
                   onClick={handleEnsureEngine}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:text-[#2BA1B9] disabled:opacity-50"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-violet-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50"
                 >
                   <RefreshCw size={12} className={updatingEngine || mediaTools?.ytDlpDownloading ? 'animate-spin' : ''} />
                   {mediaTools?.ytDlpReady ? 'Update' : 'Install Now'}
@@ -265,36 +273,77 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               </p>
               {catList
                 .filter((c) => c.name !== 'General')
-                .map((cat) => (
-                  <div
-                    key={cat.name}
-                    className="rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-3 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-[#094154]">{cat.name}</span>
-                      <span className="text-[10px] text-[#4D909D]">Automatic extension matching</span>
+                .map((cat) => {
+                  const styleMap: Record<string, { icon: React.ReactNode; badge: string; border: string }> = {
+                    Compressed: {
+                      icon: <FileArchive size={13} className="text-[#8C6839]" />,
+                      badge: 'bg-[#C5B095]/25 text-[#7A572C]',
+                      border: 'border-[#C5B095]/60',
+                    },
+                    Documents: {
+                      icon: <FileText size={13} className="text-sky-600" />,
+                      badge: 'bg-sky-50 text-sky-700',
+                      border: 'border-sky-200/80',
+                    },
+                    Music: {
+                      icon: <Music size={13} className="text-[#2BA1B9]" />,
+                      badge: 'bg-[#2BA1B9]/15 text-[#094154]',
+                      border: 'border-[#2BA1B9]/35',
+                    },
+                    Programs: {
+                      icon: <Cpu size={13} className="text-[#094154]" />,
+                      badge: 'bg-[#C1CCDF]/45 text-[#094154]',
+                      border: 'border-[#C1CCDF]',
+                    },
+                    Video: {
+                      icon: <Film size={13} className="text-violet-600" />,
+                      badge: 'bg-violet-50 text-violet-700',
+                      border: 'border-violet-200/80',
+                    },
+                  };
+                  const st = styleMap[cat.name] ?? {
+                    icon: <FolderCog size={13} className="text-[#4D909D]" />,
+                    badge: 'bg-[#F8FAFC] text-[#4D909D]',
+                    border: 'border-[#C1CCDF]/80',
+                  };
+                  return (
+                    <div
+                      key={cat.name}
+                      className={`rounded-xl border ${st.border} bg-[#F8FAFC]/80 p-3 space-y-2`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="inline-flex items-center gap-2 font-bold text-[#094154]">
+                          <span className={`flex h-6 w-6 items-center justify-center rounded-lg ${st.badge}`}>
+                            {st.icon}
+                          </span>
+                          {cat.name}
+                        </span>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.badge}`}>
+                          Automatic extension matching
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={cat.extensions}
+                        onChange={(e) =>
+                          setCatList((prev) =>
+                            prev.map((x) => (x.name === cat.name ? { ...x, extensions: e.target.value } : x))
+                          )
+                        }
+                        className="w-full rounded-lg border border-[#C1CCDF] bg-white px-2.5 py-1.5 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                      />
                     </div>
-                    <input
-                      type="text"
-                      value={cat.extensions}
-                      onChange={(e) =>
-                        setCatList((prev) =>
-                          prev.map((x) => (x.name === cat.name ? { ...x, extensions: e.target.value } : x))
-                        )
-                      }
-                      className="w-full rounded-lg border border-[#C1CCDF] bg-white px-2.5 py-1.5 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
-                    />
-                  </div>
-                ))}
+                  );
+                })}
             </div>
           )}
 
           {tab === 'speed' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-4">
+              <div className="flex items-center justify-between rounded-xl border border-[#C5B095]/65 bg-[#C5B095]/12 p-4">
                 <div>
                   <div className="font-bold text-[#094154]">Enable Global Speed Limiter</div>
-                  <div className="mt-0.5 text-[11px] text-[#094154]/60">
+                  <div className="mt-0.5 text-[11px] text-[#094154]/65">
                     Shared token bucket cap across all active downloads simultaneously.
                   </div>
                 </div>
@@ -302,7 +351,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   type="button"
                   onClick={() => setForm({ ...form, globalSpeedLimitOn: !form.globalSpeedLimitOn })}
                   className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                    form.globalSpeedLimitOn ? 'bg-[#2BA1B9]' : 'bg-[#C1CCDF]'
+                    form.globalSpeedLimitOn ? 'bg-[#8C6839]' : 'bg-[#C1CCDF]'
                   }`}
                 >
                   <span
@@ -321,9 +370,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     min={16}
                     value={limitKB}
                     onChange={(e) => setLimitKB(e.target.value)}
-                    className="w-44 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] tabular-nums focus:border-[#2BA1B9] focus:outline-none"
+                    className="w-44 rounded-xl border border-[#C5B095] px-3 py-2 text-xs font-semibold text-[#7A572C] tabular-nums focus:border-[#8C6839] focus:outline-none"
                   />
-                  <span className="font-medium text-[#094154]/70">KB/sec</span>
+                  <span className="font-semibold text-[#8C6839]">KB/sec</span>
                 </div>
               </div>
             </div>

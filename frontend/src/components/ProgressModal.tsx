@@ -128,29 +128,33 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
     onUpdateCompletionAction(download.id, next);
   };
 
+  const isPaused = status === 'paused';
+  const isError = status === 'error';
+  const pctBadgeCls = isCompleted
+    ? 'bg-emerald-500 text-white'
+    : isPaused
+    ? 'bg-[#C5B095] text-[#094154]'
+    : isError
+    ? 'bg-rose-500 text-white'
+    : 'bg-[#2BA1B9] text-white';
+
+  const mainBarCls = isCompleted
+    ? 'bg-gradient-to-r from-emerald-500 to-[#2BA1B9]'
+    : isPaused
+    ? 'bg-gradient-to-r from-[#C5B095] to-[#B09472]'
+    : isError
+    ? 'bg-rose-500'
+    : 'bg-gradient-to-r from-[#2BA1B9] via-[#4D909D] to-[#C5B095]';
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-[#094154]">
-      {/* File summary banner */}
-      <div className="flex shrink-0 items-center justify-between border-b border-[#C1CCDF]/70 bg-[#094154] px-4 py-2.5 text-white">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="inline-flex items-center rounded-lg bg-[#2BA1B9] px-2 py-0.5 text-xs font-bold text-white tabular-nums">
-            {progress.toFixed(1)}%
-          </span>
-          <span className="truncate text-xs font-semibold" title={download.fileName}>
-            {download.fileName}
-          </span>
-        </div>
-        <span className="ml-3 shrink-0 text-[11px] text-white/75 tabular-nums">
-          {isActive ? formatSpeed(transferRate) : statusText || status}
-        </span>
-      </div>
-
-      {/* IDM-Style Tabs: Download status | Speed Limiter | Options on completion */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
+      {/* IDM-Style Tabs + Compact Live Status Pill (no duplicate dark titlebar) */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2">
+        <div className="flex items-center gap-1">
           {[
-            { id: 'status' as ModalTab, label: 'Download status', icon: <Activity size={13} /> },
-            { id: 'limiter' as ModalTab, label: 'Speed Limiter', icon: <Gauge size={13} /> },
-            { id: 'completion' as ModalTab, label: 'Options on completion', icon: <CheckSquare size={13} /> },
+            { id: 'status' as ModalTab, label: 'Download status', icon: <Activity size={13} />, accent: 'border-[#2BA1B9]', iconCls: 'text-[#2BA1B9]' },
+            { id: 'limiter' as ModalTab, label: 'Speed Limiter', icon: <Gauge size={13} />, accent: 'border-[#8C6839]', iconCls: 'text-[#8C6839]' },
+            { id: 'completion' as ModalTab, label: 'Options on completion', icon: <CheckSquare size={13} />, accent: 'border-emerald-600', iconCls: 'text-emerald-600' },
           ].map((tab) => {
             const active = activeTab === tab.id;
             return (
@@ -160,53 +164,78 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                 onClick={() => setActiveTab(tab.id)}
                 className={`flex items-center gap-1.5 rounded-t-lg border-b-2 px-3.5 py-2 text-xs font-semibold transition-colors ${
                   active
-                    ? 'border-[#2BA1B9] bg-white text-[#094154]'
-                    : 'border-transparent text-[#094154]/60 hover:bg-[#C1CCDF]/25 hover:text-[#094154]'
+                    ? `${tab.accent} bg-white text-[#094154]`
+                    : 'border-transparent text-[#094154]/60 hover:bg-[#C1CCDF]/20 hover:text-[#094154]'
                 }`}
               >
-                <span className={active ? 'text-[#2BA1B9]' : 'text-[#4D909D]'}>{tab.icon}</span>
+                <span className={active ? tab.iconCls : 'text-[#094154]/45'}>{tab.icon}</span>
                 {tab.label}
                 {tab.id === 'limiter' && limitEnabled && (
-                  <span className="ml-1 h-1.5 w-1.5 rounded-full bg-[#C5B095]" />
+                  <span className="ml-1 h-1.5 w-1.5 rounded-full bg-[#8C6839]" />
                 )}
               </button>
             );
           })}
         </div>
 
+        <div className="mb-1.5 flex shrink-0 items-center gap-2">
+          <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-bold tabular-nums ${pctBadgeCls}`}>
+            {progress.toFixed(1)}%
+          </span>
+          <span className="text-[11px] font-semibold text-[#094154]/70 tabular-nums">
+            {isActive ? formatSpeed(transferRate) : statusText || status}
+          </span>
+        </div>
+      </div>
+
         {/* Tab Content */}
-        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto bg-white p-5">
           {activeTab === 'status' && (
             <div className="space-y-4">
-              {/* Active URL Pill */}
-              <div className="flex items-center gap-2 rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] px-3 py-2">
-                <span className="truncate text-[11px] font-medium text-[#094154]/80" title={download.url}>
-                  {download.url}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleCopyUrl}
-                  title="Copy URL"
-                  className="ml-auto shrink-0 rounded-md p-1 text-[#4D909D] transition-colors hover:bg-[#C1CCDF]/40 hover:text-[#094154]"
-                >
-                  {copiedUrl ? <Check size={13} className="text-[#2BA1B9]" /> : <Copy size={13} />}
-                </button>
+              {/* File Name + Active URL Pill */}
+              <div className="space-y-1.5 rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] px-3.5 py-2.5">
+                <div className="truncate text-xs font-bold text-[#094154]" title={download.fileName}>
+                  {download.fileName}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-[11px] font-medium text-[#094154]/65" title={download.url}>
+                    {download.url}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyUrl}
+                    title="Copy URL"
+                    className="ml-auto shrink-0 rounded-md p-1 text-[#8C6839] transition-colors hover:bg-[#C5B095]/25 hover:text-[#094154]"
+                  >
+                    {copiedUrl ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                  </button>
+                </div>
               </div>
 
               {/* Info Panel (2-column clean key-value metrics) */}
-              <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-xl border border-[#C1CCDF]/65 bg-white p-4 text-xs shadow-[0_1px_2px_rgba(9,65,84,0.03)]">
+              <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-xl border border-[#C1CCDF]/75 bg-gradient-to-br from-white to-[#F8FAFC] p-4 text-xs shadow-[0_1px_2px_rgba(9,65,84,0.03)]">
                 <div className="flex items-center justify-between">
                   <span className="text-[#094154]/60">Status</span>
-                  <span className="flex items-center gap-1.5 font-semibold text-[#094154]">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      isActive
+                        ? 'bg-[#2BA1B9]/12 text-[#094154]'
+                        : isCompleted
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : isError
+                        ? 'bg-rose-50 text-rose-700'
+                        : 'bg-[#C5B095]/28 text-[#7A572C]'
+                    }`}
+                  >
                     <span
                       className={`h-2 w-2 rounded-full ${
                         isActive
                           ? 'animate-pulse bg-[#2BA1B9]'
                           : isCompleted
                           ? 'bg-emerald-500'
-                          : status === 'error'
+                          : isError
                           ? 'bg-rose-500'
-                          : 'bg-[#C5B095]'
+                          : 'bg-[#8C6839]'
                       }`}
                     />
                     {statusText || status}
@@ -224,20 +253,22 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   <span className="text-[#094154]/60">Downloaded</span>
                   <span className="font-semibold text-[#094154] tabular-nums">
                     {formatBytes(downloaded)}{' '}
-                    <span className="text-[#2BA1B9]">({progress.toFixed(2)}%)</span>
+                    <span className={isPaused ? 'text-[#8C6839]' : isCompleted ? 'text-emerald-600' : 'text-[#2BA1B9]'}>
+                      ({progress.toFixed(2)}%)
+                    </span>
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between">
                   <span className="text-[#094154]/60">Transfer rate</span>
-                  <span className="font-bold text-[#2BA1B9] tabular-nums">
+                  <span className={`font-bold tabular-nums ${isActive ? 'text-[#2BA1B9]' : 'text-[#8C6839]'}`}>
                     {isActive ? formatSpeed(transferRate) : '0 KB/sec'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between">
                   <span className="text-[#094154]/60">Time left</span>
-                  <span className="font-semibold text-[#094154] tabular-nums">
+                  <span className="font-semibold text-[#7A572C] tabular-nums">
                     {isCompleted ? 'Done' : isActive ? formatETA(timeLeftSec) : '—'}
                   </span>
                 </div>
@@ -247,17 +278,17 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                       resumeCapable
-                        ? 'bg-[#2BA1B9]/12 text-[#094154]'
-                        : 'bg-[#C5B095]/30 text-[#094154]'
+                        ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
+                        : 'bg-[#C5B095]/30 text-[#7A572C] ring-1 ring-[#C5B095]/60'
                     }`}
                   >
                     {resumeCapable ? (
                       <>
-                        <ShieldCheck size={12} className="text-[#2BA1B9]" /> Yes
+                        <ShieldCheck size={12} className="text-emerald-600" /> Yes
                       </>
                     ) : (
                       <>
-                        <ShieldAlert size={12} className="text-[#C5B095]" /> No
+                        <ShieldAlert size={12} className="text-[#8C6839]" /> No
                       </>
                     )}
                   </span>
@@ -270,11 +301,11 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                 </div>
               )}
 
-              {/* Main Progress Bar (#2BA1B9) */}
+              {/* Main Progress Bar */}
               <div className="space-y-1.5">
                 <div className="relative h-3.5 w-full overflow-hidden rounded-full bg-[#C1CCDF]/45">
                   <div
-                    className={`relative h-full rounded-full bg-gradient-to-r from-[#2BA1B9] to-[#4D909D] transition-all duration-300 ${
+                    className={`relative h-full rounded-full transition-all duration-300 ${mainBarCls} ${
                       isActive ? 'progress-shimmer' : ''
                     }`}
                     style={{ width: `${progress}%` }}
@@ -287,16 +318,16 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowDetails((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3.5 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-[#4D909D] hover:bg-[#C1CCDF]/25"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3.5 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-[#C5B095] hover:bg-[#C5B095]/15"
                 >
                   {showDetails ? (
                     <>
-                      <ChevronsUp size={14} className="text-[#4D909D]" />
+                      <ChevronsUp size={14} className="text-[#8C6839]" />
                       &laquo; Hide details
                     </>
                   ) : (
                     <>
-                      <ChevronsDown size={14} className="text-[#4D909D]" />
+                      <ChevronsDown size={14} className="text-[#8C6839]" />
                       Show details &raquo;
                     </>
                   )}
@@ -308,16 +339,16 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenFile(download.id)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#4D909D]"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700"
                       >
                         <FileCheck2 size={14} /> Open File
                       </button>
                       <button
                         type="button"
                         onClick={() => onOpenFolder(download.id)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:bg-[#F8FAFC]"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5B095] bg-[#C5B095]/15 px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:bg-[#C5B095]/30"
                       >
-                        <FolderOpen size={14} className="text-[#4D909D]" /> Open Folder
+                        <FolderOpen size={14} className="text-[#8C6839]" /> Open Folder
                       </button>
                     </>
                   ) : (
@@ -326,7 +357,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                         <button
                           type="button"
                           onClick={() => onPause(download.id)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-[#2BA1B9]/25 transition-colors hover:bg-[#4D909D]"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#C5B095] px-4 py-2 text-xs font-semibold text-[#094154] shadow-sm transition-colors hover:bg-[#b59c7d]"
                         >
                           <Pause size={14} /> Pause
                         </button>
@@ -342,7 +373,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                       <button
                         type="button"
                         onClick={() => onCancel(download.id)}
-                        className="rounded-xl border border-[#C1CCDF] bg-white px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700"
+                        className="rounded-xl border border-rose-200 bg-rose-50/60 px-4 py-2 text-xs font-semibold text-rose-700 transition-colors hover:border-rose-300 hover:bg-rose-100"
                       >
                         Cancel
                       </button>
@@ -360,7 +391,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   <div className="overflow-hidden rounded-xl border border-[#C1CCDF]/80">
                     <div className="max-h-44 overflow-y-auto">
                       <table className="w-full border-collapse text-left text-xs">
-                        <thead className="sticky top-0 bg-[#C1CCDF]/35 text-[11px] font-semibold text-[#094154]">
+                        <thead className="sticky top-0 bg-[#F8FAFC] text-[11px] font-semibold text-[#094154]">
                           <tr className="border-b border-[#C1CCDF]/75">
                             <th className="w-14 px-3 py-2">N.</th>
                             <th className="w-36 px-3 py-2">Downloaded</th>
@@ -390,7 +421,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                                         c.status === 'downloading'
                                           ? 'bg-[#2BA1B9]'
                                           : c.status === 'completed'
-                                          ? 'bg-[#094154]'
+                                          ? 'bg-emerald-500'
                                           : c.status === 'paused'
                                           ? 'bg-[#C5B095]'
                                           : c.status === 'error'
@@ -416,10 +447,10 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
           {/* Speed Limiter Tab */}
           {activeTab === 'limiter' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-4">
+              <div className="flex items-center justify-between rounded-xl border border-[#C5B095]/60 bg-[#C5B095]/12 p-4">
                 <div>
                   <h4 className="text-xs font-bold text-[#094154]">Use speed limiter for this download</h4>
-                  <p className="mt-0.5 text-[11px] text-[#094154]/60">
+                  <p className="mt-0.5 text-[11px] text-[#094154]/65">
                     Token-bucket rate limiter takes effect immediately without pausing connections.
                   </p>
                 </div>
@@ -429,7 +460,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   aria-checked={limitEnabled}
                   onClick={() => applySpeedLimit(!limitEnabled)}
                   className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
-                    limitEnabled ? 'bg-[#2BA1B9]' : 'bg-[#C1CCDF]'
+                    limitEnabled ? 'bg-[#8C6839]' : 'bg-[#C1CCDF]'
                   }`}
                 >
                   <span
@@ -451,12 +482,12 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                     step="any"
                     value={limitValue}
                     onChange={(e) => setLimitValue(e.target.value)}
-                    className="w-36 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] tabular-nums focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
+                    className="w-36 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] tabular-nums focus:border-[#8C6839] focus:outline-none focus:ring-2 focus:ring-[#C5B095]/30"
                   />
                   <select
                     value={limitUnit}
                     onChange={(e) => setLimitUnit(e.target.value as 'KB' | 'MB')}
-                    className="rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
+                    className="rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs font-semibold text-[#094154] focus:border-[#8C6839] focus:outline-none"
                   >
                     <option value="KB">KB/sec</option>
                     <option value="MB">MB/sec</option>
@@ -464,7 +495,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   <button
                     type="button"
                     onClick={() => applySpeedLimit(true)}
-                    className="rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#4D909D]"
+                    className="rounded-xl bg-[#C5B095] px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:bg-[#b59c7d]"
                   >
                     Apply Live
                   </button>
@@ -482,7 +513,7 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                         setLimitValue(val);
                         applySpeedLimit(true, val, isMB ? 'MB' : 'KB');
                       }}
-                      className="rounded-lg border border-[#C1CCDF] bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-[#094154] transition-colors hover:border-[#2BA1B9] hover:bg-[#2BA1B9]/10"
+                      className="rounded-lg border border-[#C5B095]/55 bg-[#F8FAFC] px-2.5 py-1 text-[11px] font-medium text-[#7A572C] transition-colors hover:border-[#8C6839] hover:bg-[#C5B095]/20"
                     >
                       {p.label}
                     </button>
@@ -490,9 +521,9 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                 </div>
               </div>
 
-              <div className="rounded-xl bg-[#C5B095]/20 px-3.5 py-2.5 text-[11px] text-[#094154]">
+              <div className="rounded-xl border border-[#C5B095]/45 bg-[#C5B095]/18 px-3.5 py-2.5 text-[11px] text-[#7A572C]">
                 Current per-download cap:{' '}
-                <span className="font-bold">
+                <span className="font-bold text-[#094154]">
                   {currentLimitBPS > 0 ? formatSpeed(currentLimitBPS) : 'Unlimited'}
                 </span>
               </div>
@@ -511,26 +542,34 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                   key: 'notify' as const,
                   title: 'Show download complete notification',
                   desc: 'Display a completion banner when all segments have been verified.',
+                  dot: 'bg-emerald-500',
+                  border: 'hover:border-emerald-300',
                 },
                 {
                   key: 'openFile' as const,
                   title: 'Open downloaded file automatically',
                   desc: 'Launch the file using your operating system default application.',
+                  dot: 'bg-[#2BA1B9]',
+                  border: 'hover:border-[#2BA1B9]/70',
                 },
                 {
                   key: 'openFolder' as const,
                   title: 'Open containing folder on completion',
                   desc: 'Highlight the saved file inside Windows Explorer or Linux file manager.',
+                  dot: 'bg-[#8C6839]',
+                  border: 'hover:border-[#C5B095]',
                 },
                 {
                   key: 'quitApp' as const,
                   title: 'Exit NGUN-X when all active downloads complete',
                   desc: 'Automatically close the application once no other downloads remain active.',
+                  dot: 'bg-rose-500',
+                  border: 'hover:border-rose-300',
                 },
               ].map((opt) => (
                 <label
                   key={opt.key}
-                  className="flex cursor-pointer items-start gap-3 rounded-xl border border-[#C1CCDF]/75 bg-[#F8FAFC] p-3.5 transition-colors hover:border-[#2BA1B9]/60"
+                  className={`flex cursor-pointer items-start gap-3 rounded-xl border border-[#C1CCDF]/75 bg-[#F8FAFC] p-3.5 transition-colors ${opt.border}`}
                 >
                   <input
                     type="checkbox"
@@ -538,8 +577,11 @@ export const ProgressModal: React.FC<ProgressModalProps> = ({
                     onChange={() => toggleCompletionFlag(opt.key)}
                     className="mt-0.5 h-4 w-4 rounded border-[#C1CCDF] accent-[#2BA1B9]"
                   />
-                  <div>
-                    <div className="text-xs font-semibold text-[#094154]">{opt.title}</div>
+                  <div className="flex-1">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#094154]">
+                      <span className={`h-2 w-2 rounded-full ${opt.dot}`} />
+                      {opt.title}
+                    </div>
                     <div className="mt-0.5 text-[11px] text-[#094154]/60">{opt.desc}</div>
                   </div>
                 </label>

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -698,59 +699,88 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 	dl.Downloaded = initialDownloaded
 	_ = e.downloadRepo.Update(dl)
 
-	// Step 4: Launch periodic real-time UI emitter + WAL progress persister
-	stopTicker := make(chan struct{})
-	tickerDone := make(chan struct{})
-	go e.runProgressTicker(task, initialDownloaded, stopTicker, tickerDone)
-
-	// Step 5: Execute all chunk workers in parallel
-	errCh := make(chan error, len(liveChunks))
-	var wg sync.WaitGroup
-	workerCtx, cancelWorkers := context.WithCancel(ctx)
-	defer cancelWorkers()
-
-	for _, lc := range liveChunks {
-		wg.Add(1)
-		go func(chunk *LiveChunk) {
-			defer wg.Done()
-			err := e.worker.Execute(workerCtx, ChunkWorkParams{
-				DownloadID:    dl.ID,
-				URL:           targetURL,
-				ResumeCapable: dl.ResumeCapable,
-				Headers:       dl.Headers,
-				Cookies:       dl.Cookies,
-				UserAgent:     dl.UserAgent,
-				Referer:       dl.Referer,
-				Target:        targetFile,
-				Chunk:         chunk,
-				MaxRetries:    settings.MaxRetries,
-				RetryDelay:    time.Duration(e.dlCfg.RetryDelaySeconds) * time.Second,
-				BufferSize:    e.dlCfg.BufferSizeBytes,
-				TotalChunks:   len(liveChunks),
-			})
-			if err != nil {
-				errCh <- err
-				if !errors.Is(err, context.Canceled) {
-					cancelWorkers()
+	// Step 4 & 5: Execute chunk workers with automatic YouTube signed-URL refresh on HTTP 403/410
+	var workerErr error
+	for ytRefreshAttempt := 0; ytRefreshAttempt <= 2; ytRefreshAttempt++ {
+		if ytRefreshAttempt > 0 {
+			for _, lc := range liveChunks {
+				if lc.Snapshot().Status != models.ChunkCompleted {
+					lc.SetState(models.ChunkPending, "Resuming with refreshed URL...")
 				}
 			}
-		}(lc)
-	}
+			dl.Status = models.StatusDownloading
+			dl.StatusText = "Resuming download..."
+			_ = e.downloadRepo.Update(dl)
+		}
 
-	wg.Wait()
-	close(errCh)
+		stopTicker := make(chan struct{})
+		tickerDone := make(chan struct{})
+		_, curBase := snapshotChunks(liveChunks)
+		go e.runProgressTicker(task, curBase, stopTicker, tickerDone)
 
-	// Stop progress ticker cleanly before final state flush
-	close(stopTicker)
-	<-tickerDone
+		errCh := make(chan error, len(liveChunks))
+		var wg sync.WaitGroup
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
 
-	// Collect any worker error
-	var workerErr error
-	for err := range errCh {
-		if err != nil && !errors.Is(err, context.Canceled) {
-			workerErr = err
+		for _, lc := range liveChunks {
+			wg.Add(1)
+			go func(chunk *LiveChunk) {
+				defer wg.Done()
+				err := e.worker.Execute(workerCtx, ChunkWorkParams{
+					DownloadID:    dl.ID,
+					URL:           targetURL,
+					ResumeCapable: dl.ResumeCapable,
+					Headers:       dl.Headers,
+					Cookies:       dl.Cookies,
+					UserAgent:     dl.UserAgent,
+					Referer:       dl.Referer,
+					Target:        targetFile,
+					Chunk:         chunk,
+					MaxRetries:    settings.MaxRetries,
+					RetryDelay:    time.Duration(e.dlCfg.RetryDelaySeconds) * time.Second,
+					BufferSize:    e.dlCfg.BufferSizeBytes,
+					TotalChunks:   len(liveChunks),
+				})
+				if err != nil {
+					errCh <- err
+					if !errors.Is(err, context.Canceled) {
+						cancelWorkers()
+					}
+				}
+			}(lc)
+		}
+
+		wg.Wait()
+		cancelWorkers()
+		close(errCh)
+
+		// Stop progress ticker cleanly before checking result
+		close(stopTicker)
+		<-tickerDone
+
+		workerErr = nil
+		for err := range errCh {
+			if err != nil && !errors.Is(err, context.Canceled) {
+				workerErr = err
+				break
+			}
+		}
+
+		if workerErr == nil || ctx.Err() != nil {
 			break
 		}
+
+		// If YouTube signed googlevideo.com URL expired / returned 403 on resume, refresh it automatically via yt-dlp
+		if ytRefreshAttempt < 2 && isYouTubeAuthExpiredErr(targetURL, workerErr) {
+			snapsNow, _ := snapshotChunks(liveChunks)
+			dl.StatusText = "Refreshing YouTube stream link..."
+			e.emitProgressSnapshot(dl, snapsNow)
+			if freshURL, ok := e.refreshYouTubeStreamURL(ctx, dl, targetURL, true); ok {
+				targetURL = freshURL
+				continue
+			}
+		}
+		break
 	}
 
 	// Graceful fallback if multi-range was rejected with 200 OK
@@ -796,7 +826,7 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 	if workerErr != nil {
 		_ = targetFile.Close()
 		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, chunkSnaps)
-		e.failTask(dl, workerErr)
+		e.failTaskWithChunks(dl, workerErr, chunkSnaps)
 		return
 	}
 
@@ -1097,14 +1127,91 @@ func (e *DownloadEngineService) emitProgressSnapshot(dl *models.Download, chunks
 }
 
 func (e *DownloadEngineService) failTask(dl *models.Download, err error) {
+	e.failTaskWithChunks(dl, err, nil)
+}
+
+func (e *DownloadEngineService) failTaskWithChunks(dl *models.Download, err error, chunks []models.ChunkProgress) {
 	dl.Status = models.StatusError
 	dl.StatusText = "Error"
 	dl.TransferRate = 0
 	dl.TimeLeftSec = -1
 	dl.ErrorMessage = err.Error()
 	_ = e.downloadRepo.Update(dl)
-	e.emitProgressSnapshot(dl, nil)
+	e.emitProgressSnapshot(dl, chunks)
 	e.events.Emit("download:updated", dl)
+}
+
+func isYouTubeAuthExpiredErr(targetURL string, err error) bool {
+	if err == nil {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(targetURL), "googlevideo.com") {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "403") || strings.Contains(msg, "410") || strings.Contains(msg, "401")
+}
+
+func (e *DownloadEngineService) refreshYouTubeStreamURL(ctx context.Context, dl *models.Download, currentURL string, preferYtDlp bool) (string, bool) {
+	sourceURL := dl.Referer
+	videoID, ok := e.mediaExtractor.IsYouTubeURL(sourceURL)
+	if !ok {
+		sourceURL = dl.URL
+		videoID, ok = e.mediaExtractor.IsYouTubeURL(sourceURL)
+	}
+	if !ok || videoID == "" {
+		return "", false
+	}
+
+	var wantItag string
+	if u, err := url.Parse(currentURL); err == nil {
+		wantItag = u.Query().Get("itag")
+	}
+
+	rCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+
+	info, err := e.mediaExtractor.ExtractYouTubeMode(rCtx, sourceURL, videoID, dl.Cookies, preferYtDlp)
+	if err != nil || info == nil || len(info.Formats) == 0 {
+		return "", false
+	}
+
+	var matched *models.MediaFormat
+	// 1. Exact itag match
+	if wantItag != "" {
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if u, uErr := url.Parse(f.URL); uErr == nil && u.Query().Get("itag") == wantItag {
+				matched = f
+				break
+			}
+		}
+	}
+	// 2. Exact FileSize match (ensures byte offsets match existing partial file)
+	if matched == nil && dl.TotalSize > 0 {
+		for i := range info.Formats {
+			if info.Formats[i].FileSize == dl.TotalSize {
+				matched = &info.Formats[i]
+				break
+			}
+		}
+	}
+	if matched == nil || matched.URL == "" {
+		return "", false
+	}
+
+	dl.FinalURL = matched.URL
+	if matched.AudioURL != "" {
+		dl.AudioURL = matched.AudioURL
+		if matched.AudioSize > 0 {
+			dl.AudioSize = matched.AudioSize
+		}
+	}
+	if matched.UserAgent != "" {
+		dl.UserAgent = matched.UserAgent
+	}
+	_ = e.downloadRepo.Update(dl)
+	return matched.URL, true
 }
 
 func (e *DownloadEngineService) executeCompletionActions(dl *models.Download) {

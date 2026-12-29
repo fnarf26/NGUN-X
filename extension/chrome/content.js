@@ -915,7 +915,7 @@
       return;
     }
 
-    if (items.length > 0) {
+    if (!isVideoPage() && items.length > 0) {
       for (const it of items) {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1004,25 +1004,26 @@
     updatePosition();
 
     const items = getCombinedMedia();
+    const visibleItems = isVideoPage() ? [] : items;
     const formats = probedResult?.url === location.href ? probedResult?.media?.formats || [] : [];
     const hasAudioOnly =
       !isVideoPage() &&
       formats.length === 0 &&
-      items.length > 0 &&
-      items.every((i) => i.kind === 'audio');
+      visibleItems.length > 0 &&
+      visibleItems.every((i) => i.kind === 'audio');
 
     const pillLabel = hasAudioOnly ? 'Download this audio' : 'Download this video';
     const topVideoFmt = formats.find((f) => f.hasVideo);
-    const topItem = items[0];
+    const topItem = visibleItems[0];
     const countLabel =
       formats.length > 0
         ? topVideoFmt?.quality
           ? `${topVideoFmt.quality} • ${formats.length}`
           : `${formats.length}`
-        : items.length > 0
+        : visibleItems.length > 0
         ? topItem?.quality
-          ? `${topItem.quality} • ${items.length}`
-          : `${items.length}`
+          ? `${topItem.quality} • ${visibleItems.length}`
+          : `${visibleItems.length}`
         : probeLoading
         ? '...'
         : isVideoPage()

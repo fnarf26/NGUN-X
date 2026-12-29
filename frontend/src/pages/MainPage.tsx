@@ -252,27 +252,6 @@ export const MainPage: React.FC = () => {
     };
   }, [loadAll, refreshMetadata, pushToast]);
 
-  // Keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT';
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
-        e.preventDefault();
-        openAddUrlWindow();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
-        e.preventDefault();
-        openOptionsWindow();
-      } else if (e.key === 'Delete' && !inInput && selectedIds.length > 0) {
-        e.preventDefault();
-        openDeleteConfirmWindow(selectedIds);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedIds, openAddUrlWindow, openOptionsWindow, openDeleteConfirmWindow]);
-
   // Derived lists & telemetry
   const filteredDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -306,6 +285,30 @@ export const MainPage: React.FC = () => {
       );
     });
   }, [downloads, activeFilter, searchQuery]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT';
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openAddUrlWindow();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        openOptionsWindow();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !inInput) {
+        e.preventDefault();
+        setSelectedIds(filteredDownloads.map((d) => d.id));
+      } else if (e.key === 'Delete' && !inInput && selectedIds.length > 0) {
+        e.preventDefault();
+        openDeleteConfirmWindow(selectedIds);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedIds, openAddUrlWindow, openOptionsWindow, openDeleteConfirmWindow, filteredDownloads]);
 
   const filterTitle = useMemo(() => {
     switch (activeFilter.kind) {
@@ -508,6 +511,7 @@ export const MainPage: React.FC = () => {
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSelectIds={setSelectedIds}
+          onDeleteSelected={() => openDeleteConfirmWindow(selectedIds)}
           onOpenProgress={openProgressWindow}
           onOpenFile={handleOpenFile}
           onContextMenu={(e, dl) => {

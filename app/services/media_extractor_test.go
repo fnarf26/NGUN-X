@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,6 +294,105 @@ func TestLiveYouTubeExtraction(t *testing.T) {
 	for _, f := range res.Media.Formats {
 		t.Logf("  - [%s] %s | video=%d audio=%d mux=%v -> %s",
 			f.ID, f.Label, f.FileSize, f.AudioSize, f.NeedsMux, f.SuggestedName)
+	}
+}
+
+func TestLiveYouTubePauseResume(t *testing.T) {
+	if os.Getenv("NGUNX_LIVE_YT_TEST") == "" {
+		t.Skip("set NGUNX_LIVE_YT_TEST=1 to run live YouTube pause/resume test")
+	}
+	engine, _, _, _, _, _ := setupTestEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	rawURL := "https://www.youtube.com/watch?v=1iaForya1p0"
+	res, err := engine.ProbeURL(ctx, rawURL, nil, "", "", "")
+	if err != nil {
+		t.Fatalf("ProbeURL failed: %v", err)
+	}
+	if res.Media == nil || len(res.Media.Formats) == 0 {
+		t.Fatalf("no formats returned")
+	}
+
+	var picked *models.MediaFormat
+	for i := range res.Media.Formats {
+		f := &res.Media.Formats[i]
+		if f.FileSize > 5*1024*1024 && f.FileSize < 30*1024*1024 && strings.Contains(f.ID, "mp4") {
+			picked = f
+			break
+		}
+	}
+	if picked == nil {
+		picked = &res.Media.Formats[0]
+	}
+	t.Logf("Picked [%s] %s size=%d ua=%q referer=%q url=%s",
+		picked.ID, picked.Label, picked.FileSize, picked.UserAgent, picked.Referer, picked.URL[:min(120, len(picked.URL))])
+
+	dl, err := engine.AddDownload(models.AddDownloadRequest{
+		URL:              picked.URL,
+		AudioURL:         picked.AudioURL,
+		AudioSize:        picked.AudioSize,
+		FileName:         picked.SuggestedName,
+		FileSize:         picked.FileSize,
+		Connections:      8,
+		UserAgent:        picked.UserAgent,
+		Referer:          picked.Referer,
+		Cookies:          "CONSENT=YES+1; YSC=fake_browser_cookie_test",
+		StartImmediately: true,
+	})
+	if err != nil {
+		t.Fatalf("AddDownload failed: %v", err)
+	}
+
+	logSnap := func(label string) *models.ProgressSnapshot {
+		snap, _ := engine.GetLiveSnapshot(dl.ID)
+		if snap == nil {
+			t.Logf("[%s] snap=nil", label)
+			return nil
+		}
+		t.Logf("[%s] status=%s (%s) downloaded=%d/%d (%.2f%%) err=%q",
+			label, snap.Status, snap.StatusText, snap.Downloaded, snap.TotalSize, snap.Progress, snap.ErrorMessage)
+		for _, c := range snap.Chunks {
+			t.Logf("   chunk %d: dl=%d/%d status=%s info=%q", c.Index, c.Downloaded, c.TotalBytes, c.Status, c.Info)
+		}
+		return snap
+	}
+
+	time.Sleep(4 * time.Second)
+	s1 := logSnap("after-4s-initial")
+	if s1 != nil && s1.Status == models.StatusError {
+		t.Fatalf("initial download errored: %s", s1.ErrorMessage)
+	}
+
+	// Pause #1
+	_ = engine.StopDownload(dl.ID)
+	time.Sleep(1500 * time.Millisecond)
+	logSnap("after-pause-1")
+
+	// Resume #1
+	if err := engine.StartDownload(dl.ID); err != nil {
+		t.Fatalf("Resume #1 StartDownload failed: %v", err)
+	}
+	time.Sleep(5 * time.Second)
+	s2 := logSnap("after-resume-1")
+	if s2 != nil && s2.Status == models.StatusError {
+		t.Fatalf("Resume #1 errored: %s", s2.ErrorMessage)
+	}
+
+	// Pause #2
+	_ = engine.StopDownload(dl.ID)
+	time.Sleep(1500 * time.Millisecond)
+	logSnap("after-pause-2")
+
+	// Resume #2
+	if err := engine.StartDownload(dl.ID); err != nil {
+		t.Fatalf("Resume #2 StartDownload failed: %v", err)
+	}
+	time.Sleep(5 * time.Second)
+	s3 := logSnap("after-resume-2")
+	_ = engine.StopDownload(dl.ID)
+	if s3 != nil && s3.Status == models.StatusError {
+		t.Fatalf("Resume #2 errored: %s", s3.ErrorMessage)
 	}
 }
 

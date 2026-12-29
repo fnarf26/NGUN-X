@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileArchive,
   FileText,
@@ -14,6 +14,7 @@ import {
   AlertCircle,
   Clock,
   ExternalLink,
+  Trash2,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
 import type { Download } from '../types';
@@ -26,6 +27,7 @@ interface DownloadTableProps {
   searchQuery: string;
   onSearchChange: (q: string) => void;
   onSelectIds: (ids: string[]) => void;
+  onDeleteSelected: () => void;
   onOpenProgress: (dl: Download) => void;
   onOpenFile: (dl: Download) => void;
   onContextMenu: (e: React.MouseEvent, dl: Download) => void;
@@ -76,6 +78,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   searchQuery,
   onSearchChange,
   onSelectIds,
+  onDeleteSelected,
   onOpenProgress,
   onOpenFile,
   onContextMenu,
@@ -83,6 +86,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
 }) => {
   const [sortKey, setSortKey] = useState<SortKey>('lastTryAt');
   const [sortAsc, setSortAsc] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const lastClickedIdRef = useRef<string | null>(null);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -132,15 +137,54 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
     return copy;
   }, [downloads, sortKey, sortAsc]);
 
+  const visibleIds = useMemo(() => sortedDownloads.map((d) => d.id), [sortedDownloads]);
+  const selectedVisibleCount = useMemo(
+    () => visibleIds.filter((id) => selectedIds.includes(id)).length,
+    [visibleIds, selectedIds]
+  );
+  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectAll = () => {
+    if (allVisibleSelected) {
+      onSelectIds([]);
+    } else {
+      onSelectIds(visibleIds);
+    }
+  };
+
+  const toggleOne = (id: string) => {
+    if (selectedIds.includes(id)) {
+      onSelectIds(selectedIds.filter((x) => x !== id));
+    } else {
+      onSelectIds([...selectedIds, id]);
+    }
+    lastClickedIdRef.current = id;
+  };
+
   const handleRowClick = (e: React.MouseEvent, id: string) => {
-    if (e.ctrlKey || e.metaKey) {
-      if (selectedIds.includes(id)) {
-        onSelectIds(selectedIds.filter((x) => x !== id));
-      } else {
-        onSelectIds([...selectedIds, id]);
+    if (e.shiftKey && lastClickedIdRef.current) {
+      const start = visibleIds.indexOf(lastClickedIdRef.current);
+      const end = visibleIds.indexOf(id);
+      if (start !== -1 && end !== -1) {
+        const [lo, hi] = start <= end ? [start, end] : [end, start];
+        const range = visibleIds.slice(lo, hi + 1);
+        const merged = Array.from(new Set([...selectedIds, ...range]));
+        onSelectIds(merged);
+        return;
       }
+    }
+    if (e.ctrlKey || e.metaKey) {
+      toggleOne(id);
     } else {
       onSelectIds([id]);
+      lastClickedIdRef.current = id;
     }
   };
 
@@ -216,13 +260,34 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
 
   return (
     <section className="flex min-w-0 flex-1 flex-col bg-white">
-      {/* Sub-header strip with view title + search */}
-      <div className="flex items-center justify-between border-b border-[#C1CCDF]/60 bg-[#F8FAFC]/70 px-4 py-2">
-        <div className="flex items-center gap-2">
+      {/* Sub-header strip with view title + bulk select + search */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#C1CCDF]/60 bg-[#F8FAFC]/70 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-xs font-bold tracking-tight text-[#094154]">{filterTitle}</h2>
           <span className="rounded-md bg-[#C1CCDF]/45 px-2 py-0.5 text-[11px] font-medium text-[#094154]/80 tabular-nums">
             {downloads.length} {downloads.length === 1 ? 'item' : 'items'}
           </span>
+          {sortedDownloads.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={toggleSelectAll}
+                className="rounded-md border border-[#C1CCDF] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:text-[#2BA1B9]"
+              >
+                {allVisibleSelected ? 'Batal Pilih' : 'Pilih Semua'}
+              </button>
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onDeleteSelected}
+                  className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200 transition-colors hover:bg-rose-100"
+                >
+                  <Trash2 size={11} />
+                  Hapus ({selectedIds.length})
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         <div className="relative w-36 sm:w-52 md:w-64">
@@ -264,6 +329,17 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           <table className="w-full border-collapse text-left">
             <thead className="sticky top-0 z-10 bg-[#C1CCDF]/35 backdrop-blur-sm">
               <tr className="border-b border-[#C1CCDF]/85 text-[11px] font-semibold uppercase tracking-wide text-[#094154]/85">
+                <th className="w-[38px] px-3 py-2.5 text-center select-none">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAll}
+                    title="Pilih Semua / Batal Pilih"
+                    aria-label="Select all downloads"
+                    className="h-3.5 w-3.5 cursor-pointer rounded border-[#C1CCDF] accent-[#2BA1B9]"
+                  />
+                </th>
                 {columns.map((col) => (
                   <th key={col.key} className={`px-3 py-2.5 select-none ${col.width}`}>
                     <button
@@ -305,8 +381,22 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                         : 'hover:bg-[#C1CCDF]/20 text-[#094154]'
                     }`}
                   >
+                    {/* Selection Checkbox */}
+                    <td
+                      onClick={(e) => e.stopPropagation()}
+                      className={`px-3 py-2.5 text-center ${selected ? 'border-l-2 border-[#2BA1B9]' : 'border-l-2 border-transparent'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        onChange={() => toggleOne(dl.id)}
+                        aria-label={`Select ${dl.fileName}`}
+                        className="h-3.5 w-3.5 cursor-pointer rounded border-[#C1CCDF] accent-[#2BA1B9]"
+                      />
+                    </td>
+
                     {/* File Name */}
-                    <td className={`px-3 py-2.5 ${selected ? 'border-l-2 border-[#2BA1B9]' : 'border-l-2 border-transparent'}`}>
+                    <td className="px-3 py-2.5">
                       <div className="flex items-center gap-2.5 min-w-0">
                         {(() => {
                           const badge = fileBadgeForCategory(dl.category);

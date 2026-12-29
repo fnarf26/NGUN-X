@@ -1,6 +1,8 @@
 // NGUN-X Browser Extension Background Script (Chrome MV3 + Firefox MV3 compatible)
 const ext = typeof browser !== 'undefined' ? browser : chrome;
 const BRIDGE_BASE = 'http://127.0.0.1:45890';
+const NATIVE_HOST_NAME = 'com.ngunx.bridge';
+let wakeDesktopPromise = null;
 
 // Per-tab detected media store: Map<tabId, Array<MediaItem>>
 const tabMedia = new Map();
@@ -13,6 +15,7 @@ const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|flv|m3u8|mpd|mp3|m4a|aac|ogg|o
 const HLS_EXT_RE = /\.m3u8(?:$|[?#])/i;
 const IGNORE_SEGMENT_RE = /\.(ts|m4s|cmfv|cmfa)(?:$|[?#])/i;
 const IGNORE_HOST_RE = /(^|\.)googlevideo\.com$/i; // YouTube page URL itself is extracted cleanly by NGUN-X
+const UI_AUDIO_NOISE_RE = /(?:\/s\/search\/audio\/|gstatic\.com\/.*\/audio\/|(?:^|\/)(?:success|open|no_input|failure|beep|click|notify|chime|ding)\.(?:mp3|ogg|wav)(?:$|[?#]))/i;
 
 const VIDEO_PAGE_PATTERNS = [
   /^https?:\/\/(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?.*v=|shorts\/|live\/)/i,
@@ -466,11 +469,12 @@ ext.webRequest.onHeadersReceived.addListener(
     const matchesExt = MEDIA_EXT_RE.test(details.url);
     if (!kindFromCT && !matchesExt) return;
     if (IGNORE_SEGMENT_RE.test(details.url)) return;
+    if (UI_AUDIO_NOISE_RE.test(details.url)) return;
 
     const isHls = kindFromCT === 'hls' || HLS_EXT_RE.test(details.url);
 
-    // Skip tiny < 25 KB tracking/beep fragments for non-playlist video files
-    if (!isHls && contentLength > 0 && contentLength < 25 * 1024 && kindFromCT === 'video') return;
+    // Skip tiny < 40 KB UI sound effects / tracking fragments for non-HLS media files
+    if (!isHls && contentLength > 0 && contentLength < 40 * 1024) return;
 
     const mediaKind = isHls
       ? 'video'
@@ -481,6 +485,11 @@ ext.webRequest.onHeadersReceived.addListener(
       if (ext.runtime.lastError) return;
       const pageTitle = tab?.title || '';
       const pageUrl = tab?.url || '';
+
+      // On known video platforms (YouTube, etc.), ignore small UI audio clips so real video extraction is shown
+      if (isVideoPageUrl(pageUrl) && !isHls && mediaKind === 'audio' && (contentLength === 0 || contentLength < 150 * 1024)) {
+        return;
+      }
 
       if (isHls) {
         let seenHls = inspectedHls.get(details.tabId);
@@ -596,9 +605,64 @@ async function checkBridgeHealth() {
   }
 }
 
+async function ensureDesktopRunning() {
+  const health = await checkBridgeHealth();
+  if (health.online) return true;
+
+  if (wakeDesktopPromise) return wakeDesktopPromise;
+
+  wakeDesktopPromise = new Promise((resolve) => {
+    if (!ext.runtime?.sendNativeMessage) {
+      resolve(false);
+      return;
+    }
+    try {
+      const maybePromise = ext.runtime.sendNativeMessage(
+        NATIVE_HOST_NAME,
+        { action: 'ensure_running' },
+        (resp) => {
+          if (ext.runtime.lastError) {
+            resolve(false);
+            return;
+          }
+          resolve(Boolean(resp?.ok));
+        }
+      );
+      // Firefox Promise-based runtime.sendNativeMessage support
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise
+          .then((resp) => resolve(Boolean(resp?.ok)))
+          .catch(() => resolve(false));
+      }
+    } catch {
+      resolve(false);
+    }
+  }).finally(() => {
+    wakeDesktopPromise = null;
+  });
+
+  const woke = await wakeDesktopPromise;
+  if (woke) return true;
+  const recheck = await checkBridgeHealth();
+  return Boolean(recheck.online);
+}
+
+async function fetchBridge(path, init) {
+  try {
+    return await fetch(`${BRIDGE_BASE}${path}`, init);
+  } catch (err) {
+    // NGUN-X Desktop is not open — auto-launch hidden background engine via Native Messaging (IDM style)
+    const woke = await ensureDesktopRunning();
+    if (!woke) {
+      throw new Error('NGUN-X Desktop offline. Jalankan NGUN-X sekali agar auto-launch terdaftar.');
+    }
+    return await fetch(`${BRIDGE_BASE}${path}`, init);
+  }
+}
+
 async function probeMediaWithDesktop(targetUrl, pageUrl) {
   const cookies = await getCookiesString(targetUrl);
-  const resp = await fetch(`${BRIDGE_BASE}/api/v1/probe`, {
+  const resp = await fetchBridge('/api/v1/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -682,7 +746,7 @@ async function sendDownloadToDesktop(payload, tabId = -1) {
     hlsManifest: payload.hlsManifest || '',
   };
 
-  const resp = await fetch(`${BRIDGE_BASE}/api/v1/downloads`, {
+  const resp = await fetchBridge('/api/v1/downloads', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -695,7 +759,7 @@ async function sendDownloadToDesktop(payload, tabId = -1) {
 }
 
 async function openDesktopWindow(mode, param = '') {
-  const resp = await fetch(`${BRIDGE_BASE}/api/v1/windows/open`, {
+  const resp = await fetchBridge('/api/v1/windows/open', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, param }),

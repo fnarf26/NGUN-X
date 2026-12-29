@@ -336,13 +336,19 @@ func (w *ChunkWorkerService) downloadOnce(ctx context.Context, p ChunkWorkParams
 }
 
 func applyRequestHeaders(req *http.Request, headers map[string]string, cookies, userAgent, referer string) {
+	isGoogleVideo := req.URL != nil && strings.Contains(strings.ToLower(req.URL.Hostname()), "googlevideo.com")
+	uaLower := strings.ToLower(userAgent)
+	isMobileYTUA := strings.Contains(uaLower, "com.google.ios.youtube") || strings.Contains(uaLower, "com.google.android.youtube")
+
 	if userAgent != "" {
 		req.Header.Set("User-Agent", userAgent)
 	}
-	if cookies != "" {
+	// Mobile InnerTube clients do not send desktop web cookies or web Referer to googlevideo.com
+	// (sending them causes HTTP 403 Forbidden on resumed Range requests).
+	if cookies != "" && !(isGoogleVideo && isMobileYTUA) {
 		req.Header.Set("Cookie", cookies)
 	}
-	if referer != "" {
+	if referer != "" && !(isGoogleVideo && isMobileYTUA) {
 		req.Header.Set("Referer", referer)
 	}
 	for k, v := range headers {

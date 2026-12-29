@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"time"
 
 	"ngun-x/app/controllers"
 	"ngun-x/app/repositories"
@@ -139,6 +140,19 @@ func (a *Application) OnStartup(ctx context.Context) {
 
 	a.QueueScheduler.StartBackgroundLoop()
 	a.DownloadEngine.MediaTools().EnsureYtDlpAsync()
+	go func() {
+		_ = services.RegisterNativeMessagingHosts(a.AppConfig.DataDir)
+	}()
+
+	a.Bridge.SetShowMainWindowHandler(func() {
+		runtime.WindowUnminimise(ctx)
+		runtime.WindowShow(ctx)
+		runtime.WindowSetAlwaysOnTop(ctx, true)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			runtime.WindowSetAlwaysOnTop(ctx, false)
+		}()
+	})
 
 	// Always start loopback bridge so spawned native OS child windows communicate in real time
 	if err := a.Bridge.Start(); err != nil {

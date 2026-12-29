@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"ngun-x/app/controllers"
+	"ngun-x/app/services"
 	"ngun-x/bootstrap"
+	"ngun-x/config"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -24,9 +26,32 @@ var assets embed.FS
 var appIcon []byte
 
 func main() {
+	// One-shot registration of Chrome/Edge/Brave/Firefox Native Messaging manifests (e.g. from installer)
+	if services.IsRegisterNativeHostInvocation(os.Args) {
+		_ = services.RegisterNativeMessagingHosts(config.DefaultAppConfig().DataDir)
+		return
+	}
+
+	// Browser Native Messaging host mode: wakes hidden background bridge when NGUN-X isn't open
+	if services.IsNativeMessagingInvocation(os.Args) {
+		_ = services.RunNativeMessagingHost()
+		return
+	}
+
 	// Spawned native OS child window mode (Options, Scheduler, Add URL, Progress, Delete, About)
 	if childMode := os.Getenv("NGUNX_WINDOW_MODE"); childMode != "" {
 		runChildOSWindow(childMode)
+		return
+	}
+
+	startHidden := os.Getenv("NGUNX_START_HIDDEN") == "1"
+
+	// Single-instance check: if a background/main NGUN-X instance is already serving :45890,
+	// reveal its main window (on normal launch) and exit cleanly.
+	if services.IsBridgeHealthy(services.DefaultBridgeURL) {
+		if !startHidden {
+			services.WakeExistingMainWindow(services.DefaultBridgeURL)
+		}
 		return
 	}
 
@@ -41,6 +66,7 @@ func main() {
 		Height:           760,
 		MinWidth:         480,
 		MinHeight:        360,
+		StartHidden:      startHidden,
 		BackgroundColour: &options.RGBA{R: 248, G: 250, B: 252, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: assets,

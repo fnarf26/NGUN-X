@@ -29,6 +29,7 @@ type BridgeServer struct {
 	queue    *controllers.QueueController
 	window   *controllers.WindowController
 	events   *services.EventBus
+	showMain func()
 	server   *http.Server
 	unsub    func()
 
@@ -75,6 +76,13 @@ func (b *BridgeServer) AttachControllers(
 	b.settings = settings
 	b.queue = queue
 	b.window = window
+}
+
+// SetShowMainWindowHandler registers the callback used to reveal a hidden main window.
+func (b *BridgeServer) SetShowMainWindowHandler(fn func()) {
+	b.mu.Lock()
+	b.showMain = fn
+	b.mu.Unlock()
 }
 
 // IsRunning reports whether the localhost HTTP/WebSocket bridge is actively listening.
@@ -124,6 +132,7 @@ func (b *BridgeServer) Start() error {
 	mux.HandleFunc("/api/v1/queues/start", b.withCORS(b.handleQueueStart))
 	mux.HandleFunc("/api/v1/queues/stop", b.withCORS(b.handleQueueStop))
 	mux.HandleFunc("/api/v1/windows/open", b.withCORS(b.handleWindowOpen))
+	mux.HandleFunc("/api/v1/windows/show-main", b.withCORS(b.handleShowMainWindow))
 	mux.HandleFunc("/ws", b.handleWebSocket)
 
 	b.server = &http.Server{
@@ -667,6 +676,20 @@ func (b *BridgeServer) handleWindowOpen(w http.ResponseWriter, r *http.Request) 
 	if err := b.window.OpenChildWindow(payload.Mode, payload.Param); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (b *BridgeServer) handleShowMainWindow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	b.mu.RLock()
+	fn := b.showMain
+	b.mu.RUnlock()
+	if fn != nil {
+		fn()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

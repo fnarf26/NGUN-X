@@ -48,6 +48,9 @@ Section "NGUN-X Core" SecCore
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+  ; Register Chrome/Edge/Brave/Firefox Native Messaging host for auto-launch downloads
+  ExecWait '"$INSTDIR\${PRODUCT_EXE}" --register-native-host'
+
   ; Desktop & Start Menu Shortcuts
   CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}" "" "$INSTDIR\${PRODUCT_EXE}" 0
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"

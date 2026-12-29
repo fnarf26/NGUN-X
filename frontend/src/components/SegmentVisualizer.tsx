@@ -27,17 +27,17 @@ export const SegmentVisualizer: React.FC<SegmentVisualizerProps> = ({ chunks, to
   const getFillColor = (status: ChunkProgress['status']) => {
     switch (status) {
       case 'completed':
-        return 'bg-[#094154]';
+        return 'bg-emerald-500';
       case 'downloading':
         return 'bg-[#2BA1B9]';
       case 'connecting':
-        return 'bg-[#4D909D]/70 animate-pulse';
+        return 'bg-[#4D909D]/75 animate-pulse';
       case 'paused':
         return 'bg-[#C5B095]';
       case 'error':
         return 'bg-rose-500';
       default:
-        return 'bg-[#4D909D]/40';
+        return 'bg-[#C1CCDF]/65';
     }
   };
 
@@ -53,7 +53,7 @@ export const SegmentVisualizer: React.FC<SegmentVisualizerProps> = ({ chunks, to
             Active
           </span>
           <span className="flex items-center gap-1">
-            <span className="h-2 w-2 rounded-xs bg-[#094154]" />
+            <span className="h-2 w-2 rounded-xs bg-emerald-500" />
             Completed
           </span>
           <span className="flex items-center gap-1">
@@ -78,7 +78,7 @@ export const SegmentVisualizer: React.FC<SegmentVisualizerProps> = ({ chunks, to
                 className="relative flex items-end"
               >
                 <span
-                  className="h-1.5 w-[2px] rounded-t-full bg-[#4D909D]/80"
+                  className="h-1.5 w-[2px] rounded-t-full bg-[#C5B095]"
                   title={`Conn #${chunk.index} start: ${formatBytes(chunk.startByte)}`}
                 />
               </div>

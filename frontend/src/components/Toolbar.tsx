@@ -50,9 +50,9 @@ const TONE_CLASSES: Record<
 > = {
   primary: {
     button:
-      'bg-gradient-to-br from-[#2BA1B9] to-[#094154] text-white shadow-sm shadow-[#2BA1B9]/30 hover:from-[#2BA1B9] hover:to-[#2BA1B9]',
-    iconWrap: 'bg-white/20',
-    iconText: 'text-white',
+      'bg-gradient-to-br from-[#2BA1B9] via-[#1B7A94] to-[#094154] text-white shadow-sm shadow-[#094154]/25 ring-1 ring-inset ring-white/15 hover:from-[#32B2CC] hover:via-[#228DA8] hover:to-[#0C5269] hover:shadow-md hover:shadow-[#2BA1B9]/30',
+    iconWrap: 'bg-transparent',
+    iconText: 'text-white drop-shadow-xs',
   },
   emerald: {
     button: 'text-[#094154] hover:bg-emerald-50/90',

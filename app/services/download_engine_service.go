@@ -529,16 +529,19 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 	}
 
 	saveDir := strings.TrimSpace(req.SaveDir)
-	if saveDir == "" {
+	isDefaultDir := saveDir == "" || filepath.Clean(saveDir) == filepath.Clean(settings.DefaultSaveDir)
+	if isDefaultDir {
 		saveDir = settings.DefaultSaveDir
 		// Check category-specific custom save dir
+		hasCustomCatDir := false
 		for _, c := range cats {
 			if c.Name == category && strings.TrimSpace(c.SaveDir) != "" {
 				saveDir = c.SaveDir
+				hasCustomCatDir = true
 				break
 			}
 		}
-		if settings.CategorizeSubfolders && category != "" {
+		if !hasCustomCatDir && settings.CategorizeSubfolders && category != "" {
 			saveDir = filepath.Join(saveDir, category)
 		}
 	}

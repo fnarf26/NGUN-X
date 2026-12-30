@@ -242,19 +242,6 @@ export const MenuBar: React.FC<MenuBarProps> = ({
             {formatSpeed(bridgeStatus.totalTransferRate)}
           </div>
         )}
-        <button
-          type="button"
-          onClick={onOpenOptions}
-          title={`Localhost Browser Bridge: http://${bridgeStatus.address}`}
-          className="flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 text-white/85 transition-colors hover:bg-white/20"
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              bridgeStatus.running ? 'bg-emerald-400' : 'bg-[#C5B095]'
-            }`}
-          />
-          <span className="font-medium">Bridge :{bridgeStatus.address.split(':')[1] || '45890'}</span>
-        </button>
       </div>
     </header>
   );

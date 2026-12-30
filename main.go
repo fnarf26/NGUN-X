@@ -121,6 +121,7 @@ func runChildOSWindow(mode string) {
 		Height:           height,
 		MinWidth:         minW,
 		MinHeight:        minH,
+		DisableResize:    true,
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: assets,

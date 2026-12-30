@@ -1058,7 +1058,13 @@
 
     const items = getCombinedMedia();
     const visibleItems = isVideoPage() ? [] : items;
-    const formats = probedResult?.url === location.href ? probedResult?.media?.formats || [] : [];
+    const rawProbedFormats = probedResult?.url === location.href ? probedResult?.media?.formats || [] : [];
+    const isWeakHtmlFallback =
+      probedResult?.media?.extractor === 'html5-detector' &&
+      rawProbedFormats.length === 1 &&
+      (rawProbedFormats[0]?.fileSize || 0) <= 0 &&
+      visibleItems.length > 0;
+    const formats = isWeakHtmlFallback ? [] : rawProbedFormats;
     const hasAudioOnly =
       !isVideoPage() &&
       formats.length === 0 &&

@@ -271,97 +271,103 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
     [fileName, url, initialRequest.isHls]
   );
 
+  const labelCls = 'text-[11.5px] font-semibold text-[#4D909D]';
+  const rowCls = 'grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2';
+  const inputCls =
+    'h-7 min-w-0 w-full rounded-lg border border-[#C1CCDF] bg-white px-2 text-[11.5px] text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none select-text';
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8FAFC] text-[#094154] select-none">
       {/* Subtle 3-color NGUN-X accent strip */}
       <div className="h-[3px] w-full shrink-0 bg-gradient-to-r from-[#094154] via-[#2BA1B9] to-[#C5B095]" />
 
-      {/* Compact Rectangular Body (IDM File Info proportions, zero clipping) */}
-      <div className="flex-1 overflow-hidden px-3.5 py-2.5">
-        <div className="grid h-full grid-cols-[minmax(0,1fr)_116px] gap-3">
-          {/* Left Column: Compact Inline Form Rows */}
-          <div className="flex min-w-0 flex-col justify-between gap-1.5">
-            {/* URL */}
-            <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
-              <span className="text-[11.5px] font-semibold text-[#4D909D]">URL</span>
-              <div className="flex min-w-0 items-center gap-1 rounded-lg border border-[#C1CCDF] bg-white px-2 py-1 shadow-2xs">
-                <input
-                  type="text"
-                  readOnly
-                  value={url}
-                  className="min-w-0 w-full truncate bg-transparent text-[11.5px] text-[#094154]/85 focus:outline-none select-text"
-                  title={url}
+      {/* Wide & short body (IDM File Info proportions) */}
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_112px] gap-3 px-3.5 py-2.5">
+        {/* Left Column: form rows + action buttons */}
+        <div className="flex min-w-0 flex-col justify-between gap-1.5">
+          {/* URL */}
+          <div className={rowCls}>
+            <span className={labelCls}>URL</span>
+            <div className="flex h-7 min-w-0 items-center gap-1 rounded-lg border border-[#C1CCDF] bg-white px-2 shadow-2xs">
+              <input
+                type="text"
+                readOnly
+                value={url}
+                className="min-w-0 w-full truncate bg-transparent text-[11.5px] text-[#094154]/85 focus:outline-none select-text"
+                title={url}
+              />
+              <button
+                type="button"
+                onClick={handleCopyUrl}
+                title="Copy URL"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#4D909D] transition-colors hover:bg-[#2BA1B9]/12 hover:text-[#2BA1B9]"
+              >
+                {copied ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+              </button>
+            </div>
+          </div>
+
+          {/* Category + File Name */}
+          <div className={rowCls}>
+            <span className={labelCls}>Category</span>
+            <div className="grid min-w-0 grid-cols-[136px_minmax(0,1fr)] gap-1.5">
+              <div className="relative flex items-center">
+                <span
+                  className={`pointer-events-none absolute left-2 h-2 w-2 rounded-full ${theme.dot}`}
                 />
-                <button
-                  type="button"
-                  onClick={handleCopyUrl}
-                  title="Copy URL"
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#4D909D] transition-colors hover:bg-[#2BA1B9]/12 hover:text-[#2BA1B9]"
+                <select
+                  value={category}
+                  onChange={(e) => handleCategoryChange(e.target.value)}
+                  className="h-7 w-full cursor-pointer rounded-lg border border-[#C1CCDF] bg-white pl-5.5 pr-1.5 text-[11.5px] font-semibold text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none"
                 >
-                  {copied ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
-                </button>
+                  {categories.map((c) => (
+                    <option key={c.name} value={c.name}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
               </div>
+
+              <input
+                type="text"
+                value={fileName}
+                onChange={(e) => setFileName(e.target.value)}
+                placeholder="file.mp4"
+                title={fileName}
+                className={`${inputCls} font-medium`}
+              />
             </div>
+          </div>
 
-            {/* Category + File Name */}
-            <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
-              <span className="text-[11.5px] font-semibold text-[#4D909D]">Category</span>
-              <div className="grid min-w-0 grid-cols-[118px_minmax(0,1fr)] gap-1.5">
-                <div className="relative flex items-center">
-                  <span
-                    className={`pointer-events-none absolute left-2 h-2 w-2 rounded-full ${theme.dot}`}
-                  />
-                  <select
-                    value={category}
-                    onChange={(e) => handleCategoryChange(e.target.value)}
-                    className="w-full cursor-pointer rounded-lg border border-[#C1CCDF] bg-white py-1 pl-5.5 pr-1.5 text-[11.5px] font-semibold text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none"
-                  >
-                    {categories.map((c) => (
-                      <option key={c.name} value={c.name}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <input
-                  type="text"
-                  value={fileName}
-                  onChange={(e) => setFileName(e.target.value)}
-                  placeholder="file.mp4"
-                  title={fileName}
-                  className="min-w-0 w-full rounded-lg border border-[#C1CCDF] bg-white px-2 py-1 text-[11.5px] font-medium text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none select-text"
-                />
-              </div>
+          {/* Save As */}
+          <div className={rowCls}>
+            <span className={labelCls}>Save As</span>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <input
+                type="text"
+                value={saveDir}
+                onChange={(e) => {
+                  setSaveDir(e.target.value);
+                  setCustomDirTouched(true);
+                }}
+                title={saveDir}
+                className={`${inputCls} font-mono !text-[11px]`}
+              />
+              <button
+                type="button"
+                onClick={handleBrowse}
+                title="Browse Folder"
+                className="flex h-7 w-9 shrink-0 items-center justify-center rounded-lg border border-[#C5B095] bg-[#C5B095]/15 text-[#7A592F] transition-colors hover:bg-[#C5B095]/30"
+              >
+                <FolderOpen size={13} />
+              </button>
             </div>
+          </div>
 
-            {/* Save As */}
-            <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
-              <span className="text-[11.5px] font-semibold text-[#4D909D]">Save As</span>
-              <div className="flex min-w-0 items-center gap-1.5">
-                <input
-                  type="text"
-                  value={saveDir}
-                  onChange={(e) => {
-                    setSaveDir(e.target.value);
-                    setCustomDirTouched(true);
-                  }}
-                  title={saveDir}
-                  className="min-w-0 w-full rounded-lg border border-[#C1CCDF] bg-white px-2 py-1 font-mono text-[11px] text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none select-text"
-                />
-                <button
-                  type="button"
-                  onClick={handleBrowse}
-                  title="Browse Folder"
-                  className="flex h-[26px] shrink-0 items-center gap-1 rounded-lg border border-[#C5B095] bg-[#C5B095]/15 px-2 text-[11px] font-semibold text-[#7A592F] transition-colors hover:bg-[#C5B095]/30"
-                >
-                  <FolderOpen size={12} />
-                </button>
-              </div>
-            </div>
-
-            {/* Remember Path Warm Sand Box */}
-            <div className="min-w-0 rounded-lg border border-[#C5B095]/55 bg-[#C5B095]/10 px-2.5 py-1.5">
+          {/* Remember Path Warm Sand Box (indented like IDM) */}
+          <div className={rowCls}>
+            <span />
+            <div className="min-w-0 rounded-lg border border-[#C5B095]/55 bg-[#C5B095]/10 px-2.5 py-1">
               <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[#094154]">
                 <input
                   type="checkbox"
@@ -373,123 +379,125 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                   Remember this path for <strong className="text-[#7A592F]">"{category}"</strong> category
                 </span>
               </label>
-              <div
-                className="mt-0.5 truncate pl-5 font-mono text-[10px] text-[#7A592F]/90"
-                title={joinPath(saveDir, fileName)}
-              >
-                {joinPath(saveDir, fileName || '...')}
-              </div>
-            </div>
-
-            {/* Description */}
-            <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
-              <span className="text-[11.5px] font-semibold text-[#4D909D]">Description</span>
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Optional note..."
-                className="min-w-0 w-full rounded-lg border border-[#C1CCDF] bg-white px-2 py-1 text-[11.5px] text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none select-text"
-              />
+              {/* Error replaces the path preview so the window never gets clipped */}
+              {errorMsg ? (
+                <div className="truncate pl-5 text-[10px] font-semibold text-rose-700" title={errorMsg}>
+                  {errorMsg}
+                </div>
+              ) : (
+                <div
+                  className="truncate pl-5 font-mono text-[10px] text-[#7A592F]/90"
+                  title={joinPath(saveDir, fileName)}
+                >
+                  {joinPath(saveDir, fileName || '...')}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Right Column: Compact File Preview Card */}
-          <div className="flex min-w-0 flex-col items-center justify-between rounded-xl border border-[#C1CCDF]/85 bg-white px-2 py-2.5 text-center shadow-2xs">
-            <div className="flex flex-col items-center">
-              <div
-                className={`flex h-12 w-12 items-center justify-center rounded-xl ring-1 ${theme.bg} ${theme.ring}`}
-              >
-                <CategoryIcon category={category} className={theme.iconColor} />
-              </div>
+          {/* Description */}
+          <div className={rowCls}>
+            <span className={labelCls}>Description</span>
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Optional note..."
+              className={inputCls}
+            />
+          </div>
 
-              <span
-                className={`mt-2 inline-flex items-center rounded-full border px-2 py-0.5 text-[9.5px] font-bold tracking-wider ${theme.badge}`}
+          {/* Actions (IDM order: Later · Start · Cancel) */}
+          <div className={rowCls}>
+            <span />
+            <div className="grid grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                disabled={Boolean(submitting)}
+                onClick={() => handleAction('later')}
+                className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#C5B095] bg-[#C5B095]/12 px-2 text-[11.5px] font-semibold text-[#7A592F] transition-colors hover:bg-[#C5B095]/28 disabled:opacity-50"
               >
-                {extBadge}
-              </span>
-
-              <div className="mt-2 text-[9.5px] font-semibold uppercase tracking-wider text-[#4D909D]">
-                Size
-              </div>
-              <div className="text-[13px] font-bold tabular-nums text-[#094154]">
-                {fileSize > 0 ? (
-                  formatBytes(fileSize)
-                ) : probing ? (
-                  <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2BA1B9]">
-                    <Loader2 size={11} className="animate-spin" /> Checking
-                  </span>
+                {submitting === 'later' ? (
+                  <Loader2 size={13} className="animate-spin" />
                 ) : (
-                  <span className="text-[11px] font-semibold text-[#8C6839]">Auto</span>
+                  <Clock size={13} />
                 )}
-              </div>
-            </div>
+                Download Later
+              </button>
 
-            <div className="w-full space-y-1 border-t border-[#C1CCDF]/45 pt-1.5">
-              <div className="inline-flex w-full items-center justify-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
-                <ShieldCheck size={11} />
-                {settings.defaultConnections} Conn
-              </div>
-              {initialRequest.audioUrl && (
-                <div className="rounded-md bg-violet-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-700">
-                  Video+Audio
-                </div>
-              )}
-              {initialRequest.isHls && (
-                <div className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800">
-                  HLS Stream
-                </div>
-              )}
+              <button
+                type="button"
+                disabled={Boolean(submitting)}
+                onClick={() => handleAction('start')}
+                className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-[#2BA1B9] via-[#1B7A94] to-[#094154] px-2 text-[11.5px] font-semibold text-white shadow-sm shadow-[#094154]/20 transition-all hover:from-[#32B2CC] hover:via-[#228DA8] hover:to-[#0C5269] active:scale-[0.98] disabled:opacity-60"
+              >
+                {submitting === 'start' ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <DownloadIcon size={13} />
+                )}
+                Start Download
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(submitting)}
+                onClick={onClose}
+                className="h-8 rounded-lg border border-[#C1CCDF] bg-white px-2 text-[11.5px] font-semibold text-[#094154]/80 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+              >
+                Cancel
+              </button>
             </div>
           </div>
         </div>
 
-        {errorMsg && (
-          <div className="mt-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700">
-            {errorMsg}
+        {/* Right Column: File Preview Card */}
+        <div className="flex min-h-0 min-w-0 flex-col items-center justify-between rounded-xl border border-[#C1CCDF]/85 bg-white px-2 py-2.5 text-center shadow-2xs">
+          <div className="flex flex-col items-center">
+            <div
+              className={`flex h-12 w-12 items-center justify-center rounded-xl ring-1 ${theme.bg} ${theme.ring}`}
+            >
+              <CategoryIcon category={category} className={theme.iconColor} />
+            </div>
+
+            <span
+              className={`mt-2 inline-flex items-center rounded-full border px-2 py-0.5 text-[9.5px] font-bold tracking-wider ${theme.badge}`}
+            >
+              {extBadge}
+            </span>
+
+            <div className="mt-2 text-[9.5px] font-semibold uppercase tracking-wider text-[#4D909D]">
+              Size
+            </div>
+            <div className="text-[13px] font-bold tabular-nums text-[#094154]">
+              {fileSize > 0 ? (
+                formatBytes(fileSize)
+              ) : probing ? (
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2BA1B9]">
+                  <Loader2 size={11} className="animate-spin" /> Checking
+                </span>
+              ) : (
+                <span className="text-[11px] font-semibold text-[#8C6839]">Auto</span>
+              )}
+            </div>
           </div>
-        )}
-      </div>
 
-      {/* Compact Footer Actions */}
-      <div className="flex shrink-0 items-center justify-between border-t border-[#C1CCDF]/75 bg-white px-3.5 py-2">
-        <button
-          type="button"
-          disabled={Boolean(submitting)}
-          onClick={() => handleAction('later')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[#C5B095] bg-[#C5B095]/12 px-3 py-1.5 text-[11.5px] font-semibold text-[#7A592F] transition-colors hover:bg-[#C5B095]/28 disabled:opacity-50"
-        >
-          {submitting === 'later' ? (
-            <Loader2 size={13} className="animate-spin" />
-          ) : (
-            <Clock size={13} />
-          )}
-          Download Later
-        </button>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={Boolean(submitting)}
-            onClick={onClose}
-            className="rounded-lg border border-[#C1CCDF] bg-white px-3.5 py-1.5 text-[11.5px] font-semibold text-[#094154]/80 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
-          >
-            Cancel
-          </button>
-
-          <button
-            type="button"
-            disabled={Boolean(submitting)}
-            onClick={() => handleAction('start')}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#2BA1B9] via-[#1B7A94] to-[#094154] px-4 py-1.5 text-[11.5px] font-semibold text-white shadow-sm shadow-[#094154]/20 transition-all hover:from-[#32B2CC] hover:via-[#228DA8] hover:to-[#0C5269] active:scale-[0.98] disabled:opacity-60"
-          >
-            {submitting === 'start' ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <DownloadIcon size={13} />
+          <div className="w-full space-y-1 border-t border-[#C1CCDF]/45 pt-1.5">
+            <div className="inline-flex w-full items-center justify-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+              <ShieldCheck size={11} />
+              {settings.defaultConnections} Conn
+            </div>
+            {initialRequest.audioUrl && (
+              <div className="rounded-md bg-violet-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-700">
+                Video+Audio
+              </div>
             )}
-            Start Download
-          </button>
+            {initialRequest.isHls && (
+              <div className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800">
+                HLS Stream
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

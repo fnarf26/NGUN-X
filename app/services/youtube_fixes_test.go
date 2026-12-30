@@ -233,3 +233,28 @@ func TestExtractFromHTMLVideoJSRedirectEmbed(t *testing.T) {
 		t.Errorf("Container = %q, want mp4", got.Container)
 	}
 }
+
+func TestExtractFromHTMLRejects403SchemaPlaceholder(t *testing.T) {
+	mux := http.NewServeMux()
+	var srv *httptest.Server
+
+	mux.HandleFunc("/video-page", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head>
+			<title>Protected Schema Video</title>
+			<meta property="og:video" content="` + srv.URL + `/gvideo/protected.mp4" />
+		</head><body></body></html>`))
+	})
+	mux.HandleFunc("/gvideo/protected.mp4", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	extractor := NewMediaExtractorService(srv.Client(), NewMP4MuxerService())
+	info, err := extractor.ExtractFromHTML(context.Background(), srv.URL+"/video-page", "", "Mozilla/5.0", "")
+	if err == nil || info != nil {
+		t.Fatalf("expected 403 schema placeholder to be rejected, got info=%+v err=%v", info, err)
+	}
+}

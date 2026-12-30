@@ -582,9 +582,6 @@ func (s *MediaExtractorService) ExtractFromHTML(
 		// Check embedded player <iframe> URLs (1 level deep) for .m3u8 / .mp4 streams
 		candidates = s.probeIframeEmbeds(ctx, page, baseURL, cookies, userAgent, rawURL)
 	}
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no embedded video found on page")
-	}
 
 	// Forward cookies set by the embed page (e.g. Laravel/Cloudflare session cookies) to media probes
 	probeCookies := cookies
@@ -612,7 +609,11 @@ func (s *MediaExtractorService) ExtractFromHTML(
 
 		// Probe stream via HEAD with GET Range=0-15 fallback (resolves 302 chains, true size, Content-Disposition, and MIME type)
 		hasClassicExt := hasDirectMediaExt(mediaURL)
-		probedSize, probedCT, probedName, probedFinalURL := s.probeHTMLMediaCandidate(ctx, mediaURL, probeCookies, userAgent, rawURL)
+		probedSize, probedCT, probedName, probedFinalURL, probedStatus := s.probeHTMLMediaCandidate(ctx, mediaURL, probeCookies, userAgent, rawURL)
+		// Reject dead/protected SEO schema URLs (e.g. og:video returning HTTP 401/403/404/410)
+		if probedStatus >= 400 {
+			continue
+		}
 		if IsHLSContentType(probedCT) || IsHLSURL(probedFinalURL) {
 			hlsTarget := probedFinalURL
 			if hlsTarget == "" {
@@ -667,6 +668,10 @@ func (s *MediaExtractorService) ExtractFromHTML(
 		})
 	}
 	if len(formats) == 0 {
+		// Fallback to yt-dlp for dynamic AJAX/JS video sites (e.g. eporner, vimeo, dailymotion, 1000+ supported extractors)
+		if ytInfo, ytErr := s.extractViaYtDlpWithProvision(ctx, rawURL, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+			return ytInfo, nil
+		}
 		return nil, fmt.Errorf("no embedded video found on page")
 	}
 
@@ -767,24 +772,37 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		if f.URL == "" || strings.Contains(f.Protocol, "m3u8") {
 			continue
 		}
-		hasV := f.VCodec != "" && f.VCodec != "none"
-		hasA := f.ACodec != "" && f.ACodec != "none"
-		if !hasV && hasA && (f.Ext == "m4a" || strings.HasPrefix(f.ACodec, "mp4a")) {
+		explicitNoV := strings.EqualFold(f.VCodec, "none")
+		hasA := f.ACodec != "" && !strings.EqualFold(f.ACodec, "none")
+		if explicitNoV && hasA && (f.Ext == "m4a" || strings.HasPrefix(f.ACodec, "mp4a")) {
 			if bestAudio == nil || f.ABR > bestAudio.ABR {
 				bestAudio = f
 			}
 		}
 	}
 
-	formats := make([]models.MediaFormat, 0)
+	type scoredFormat struct {
+		fmt    models.MediaFormat
+		height int
+		isAV1  bool
+	}
+	progressiveVideos := make([]scoredFormat, 0)
+	audioOnlyFormats := make([]models.MediaFormat, 0)
 	byHeight := make(map[int]ytdlpFmt)
 
 	for _, f := range doc.Formats {
 		if f.URL == "" || strings.Contains(f.Protocol, "m3u8") || f.Ext == "mhtml" {
 			continue
 		}
-		hasV := f.VCodec != "" && f.VCodec != "none"
-		hasA := f.ACodec != "" && f.ACodec != "none"
+		explicitNoV := strings.EqualFold(f.VCodec, "none")
+		explicitNoA := strings.EqualFold(f.ACodec, "none")
+		extLower := strings.ToLower(f.Ext)
+		isAudioExt := extLower == "m4a" || extLower == "mp3" || extLower == "opus" || extLower == "ogg" || extLower == "aac" || extLower == "flac" || extLower == "wav"
+
+		// Note: many non-YouTube yt-dlp extractors omit vcodec/acodec ("") for muxed progressive MP4s;
+		// only explicit "none" indicates absence of video or audio tracks.
+		hasV := !explicitNoV && (f.VCodec != "" || f.Height > 0 || (!isAudioExt && !explicitNoA))
+		hasA := !explicitNoA && (f.ACodec != "" || isAudioExt || hasV)
 		if !hasV && !hasA {
 			continue
 		}
@@ -807,19 +825,41 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 			if f.Height > 0 {
 				q = fmt.Sprintf("%dp", f.Height)
 			}
-			formats = append(formats, models.MediaFormat{
-				ID:            "ytdlp-" + f.FormatID,
-				Label:         fmt.Sprintf("%s %s (Video + Audio)", q, strings.ToUpper(f.Ext)),
-				Quality:       q,
-				Container:     f.Ext,
-				URL:           f.URL,
-				FileSize:      sz,
-				HasVideo:      true,
-				HasAudio:      true,
-				SuggestedName: fmt.Sprintf("%s [%s].%s", safeTitle, q, f.Ext),
-				Category:      "Video",
-				UserAgent:     ua,
-				Referer:       ref,
+			if q == "" {
+				q = strings.ToUpper(f.Ext)
+			}
+			vcLower := strings.ToLower(f.VCodec)
+			vCodecLabel := ""
+			isAV1 := strings.Contains(vcLower, "av01") || vcLower == "av1"
+			if isAV1 {
+				vCodecLabel = "AV1"
+			} else if strings.Contains(vcLower, "vp9") || strings.Contains(vcLower, "vp09") {
+				vCodecLabel = "VP9"
+			} else if strings.Contains(vcLower, "avc") || strings.Contains(vcLower, "h264") {
+				vCodecLabel = "H.264"
+			}
+			label := fmt.Sprintf("%s %s (Video + Audio)", q, strings.ToUpper(f.Ext))
+			if vCodecLabel != "" {
+				label = fmt.Sprintf("%s %s • %s (Video + Audio)", q, strings.ToUpper(f.Ext), vCodecLabel)
+			}
+			progressiveVideos = append(progressiveVideos, scoredFormat{
+				height: f.Height,
+				isAV1:  isAV1,
+				fmt: models.MediaFormat{
+					ID:            "ytdlp-" + f.FormatID,
+					Label:         label,
+					Quality:       q,
+					Container:     f.Ext,
+					VideoCodec:    vCodecLabel,
+					URL:           f.URL,
+					FileSize:      sz,
+					HasVideo:      true,
+					HasAudio:      true,
+					SuggestedName: fmt.Sprintf("%s [%s].%s", safeTitle, q, f.Ext),
+					Category:      "Video",
+					UserAgent:     ua,
+					Referer:       ref,
+				},
 			})
 		} else if hasV && !hasA && f.Ext == "mp4" && f.Height > 0 {
 			existing, ok := byHeight[f.Height]
@@ -830,7 +870,7 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 			}
 		} else if !hasV && hasA && (f.Ext == "m4a" || f.Ext == "mp3" || f.Ext == "webm") {
 			q := fmt.Sprintf("%d kbps", int(f.ABR))
-			formats = append(formats, models.MediaFormat{
+			audioOnlyFormats = append(audioOnlyFormats, models.MediaFormat{
 				ID:            "ytdlp-audio-" + f.FormatID,
 				Label:         fmt.Sprintf("Audio Only • %s (%s)", strings.ToUpper(f.Ext), q),
 				Quality:       q,
@@ -847,6 +887,14 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		}
 	}
 
+	// Sort progressive video formats by resolution descending, preferring standard/H.264 before AV1
+	sort.SliceStable(progressiveVideos, func(i, j int) bool {
+		if progressiveVideos[i].height != progressiveVideos[j].height {
+			return progressiveVideos[i].height > progressiveVideos[j].height
+		}
+		return !progressiveVideos[i].isAV1 && progressiveVideos[j].isAV1
+	})
+
 	heights := make([]int, 0, len(byHeight))
 	for h := range byHeight {
 		heights = append(heights, h)
@@ -854,15 +902,11 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 	sort.Sort(sort.Reverse(sort.IntSlice(heights)))
 
 	// Separate audio-only formats so Video+Audio formats appear first in UI
-	audioOnlyFormats := make([]models.MediaFormat, 0)
-	videoFormats := make([]models.MediaFormat, 0)
-	for _, f := range formats {
-		if f.HasVideo {
-			videoFormats = append(videoFormats, f)
-		} else {
-			audioOnlyFormats = append(audioOnlyFormats, f)
-		}
+	videoFormats := make([]models.MediaFormat, 0, len(progressiveVideos)+len(heights))
+	for _, sf := range progressiveVideos {
+		videoFormats = append(videoFormats, sf.fmt)
 	}
+	formats := make([]models.MediaFormat, 0, len(videoFormats)+len(audioOnlyFormats))
 
 	for _, h := range heights {
 		f := byHeight[h]
@@ -1166,14 +1210,14 @@ func collectHTMLMediaURLs(page string, baseURL *url.URL) []string {
 func (s *MediaExtractorService) probeHTMLMediaCandidate(
 	ctx context.Context,
 	mediaURL, cookies, userAgent, referer string,
-) (size int64, contentType, fileName, finalURL string) {
-	doProbe := func(method string) (int64, string, string, string, bool) {
+) (size int64, contentType, fileName, finalURL string, statusCode int) {
+	doProbe := func(method string) (int64, string, string, string, int, bool) {
 		pCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
 		defer cancel()
 
 		req, err := http.NewRequestWithContext(pCtx, method, mediaURL, nil)
 		if err != nil {
-			return 0, "", "", "", false
+			return 0, "", "", "", 0, false
 		}
 		if userAgent != "" {
 			req.Header.Set("User-Agent", userAgent)
@@ -1189,12 +1233,12 @@ func (s *MediaExtractorService) probeHTMLMediaCandidate(
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
-			return 0, "", "", "", false
+			return 0, "", "", "", 0, false
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode >= 400 {
-			return 0, "", "", "", false
+			return 0, "", "", "", resp.StatusCode, false
 		}
 
 		ct := resp.Header.Get("Content-Type")
@@ -1219,18 +1263,21 @@ func (s *MediaExtractorService) probeHTMLMediaCandidate(
 		if disp != "" {
 			fName = utils.ExtractFileName(fURL, disp)
 		}
-		return sz, ct, fName, fURL, true
+		return sz, ct, fName, fURL, resp.StatusCode, true
 	}
 
-	sz, ct, name, fURL, ok := doProbe(http.MethodHead)
+	sz, ct, name, fURL, code, ok := doProbe(http.MethodHead)
 	if !ok || sz <= 0 || !isMediaProbeResponse(ct, fURL, name) {
-		if gSz, gCT, gName, gFinal, gOK := doProbe(http.MethodGet); gOK {
+		gSz, gCT, gName, gFinal, gCode, gOK := doProbe(http.MethodGet)
+		if gOK {
 			if !ok || gSz > 0 || isMediaProbeResponse(gCT, gFinal, gName) {
-				return gSz, gCT, gName, gFinal
+				return gSz, gCT, gName, gFinal, gCode
 			}
+		} else if !ok && gCode > 0 {
+			return 0, "", "", "", gCode
 		}
 	}
-	return sz, ct, name, fURL
+	return sz, ct, name, fURL, code
 }
 
 func hasDirectMediaExt(rawURL string) bool {

@@ -5,6 +5,8 @@ build/bin/
 build/release/*.exe
 build/release/*.zip
 build/release/*.tar.gz
+build/release/*.deb
+build/release/*.rpm
 frontend/dist/
 frontend/node_modules/
 

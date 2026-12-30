@@ -336,7 +336,12 @@ func TestLiveYouTubePauseResume(t *testing.T) {
 		FileSize:         picked.FileSize,
 		Connections:      8,
 		UserAgent:        picked.UserAgent,
-		Referer:          picked.Referer,
+		Referer:          "https://www.youtube.com/", // simulates truncated browser Referer
+		Headers: map[string]string{
+			"Origin":               "https://www.youtube.com",
+			"X-Browser-Channel":    "stable",
+			"X-Browser-Validation": "fake-validation-header",
+		},
 		Cookies:          "CONSENT=YES+1; YSC=fake_browser_cookie_test",
 		StartImmediately: true,
 	})

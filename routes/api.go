@@ -185,7 +185,7 @@ func (b *BridgeServer) Stop() error {
 }
 
 func isAllowedBridgeOrigin(origin string) bool {
-	if origin == "" {
+	if origin == "" || origin == "null" {
 		return true
 	}
 	lower := strings.ToLower(origin)
@@ -201,7 +201,7 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if isAllowedBridgeOrigin(origin) {
-			if origin != "" {
+			if origin != "" && origin != "null" {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 			} else {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -209,6 +209,8 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Max-Age", "600")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

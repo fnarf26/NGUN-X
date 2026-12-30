@@ -627,7 +627,9 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 		e.failTask(dl, fmt.Errorf("create HLS temp dir: %w", err))
 		return
 	}
-	defer os.RemoveAll(partsDir)
+	segPathFor := func(index int) string {
+		return filepath.Join(partsDir, fmt.Sprintf("seg_%06d.part", index))
+	}
 
 	var initBytes []byte
 	if pl.InitURL != "" {
@@ -648,21 +650,43 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	}
 
 	totalSegs := len(pl.Segments)
-	modelChunks := make([]models.Chunk, numWorkers)
-	workerSegs := make([][]hlsSegment, numWorkers)
+	// Keep the parts directory across pauses so Resume can continue from downloaded segments.
+	// Segments are assigned round-robin to workers; any segment whose .part file already exists
+	// (committed atomically via rename) is skipped on resume.
+	workerAssigned := make([][]hlsSegment, numWorkers)
+	workerRemaining := make([][]hlsSegment, numWorkers)
+	workerBaseBytes := make([]int64, numWorkers)
+	workerBaseDone := make([]int64, numWorkers)
 	for i := 0; i < totalSegs; i++ {
 		w := i % numWorkers
-		workerSegs[w] = append(workerSegs[w], pl.Segments[i])
+		workerAssigned[w] = append(workerAssigned[w], pl.Segments[i])
 	}
+
+	var existingDone int64
+	var existingBytes int64
+	for w := 0; w < numWorkers; w++ {
+		for _, seg := range workerAssigned[w] {
+			if info, statErr := os.Stat(segPathFor(seg.Index)); statErr == nil && !info.IsDir() && info.Size() > 0 {
+				existingDone++
+				existingBytes += info.Size()
+				workerBaseDone[w]++
+				workerBaseBytes[w] += info.Size()
+				continue
+			}
+			workerRemaining[w] = append(workerRemaining[w], seg)
+		}
+	}
+
+	modelChunks := make([]models.Chunk, numWorkers)
 	for w := 0; w < numWorkers; w++ {
 		modelChunks[w] = models.Chunk{
 			DownloadID: dl.ID,
 			Index:      w + 1,
 			StartByte:  0,
-			EndByte:    int64(len(workerSegs[w])),
-			Downloaded: 0,
+			EndByte:    int64(len(workerAssigned[w])),
+			Downloaded: workerBaseBytes[w],
 			Status:     models.ChunkPending,
-			Info:       fmt.Sprintf("Queued (%d segments)", len(workerSegs[w])),
+			Info:       fmt.Sprintf("Queued (%d segments)", len(workerAssigned[w])),
 		}
 	}
 	_ = e.chunkRepo.ReplaceForDownload(dl.ID, modelChunks)
@@ -678,10 +702,16 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	dl.Status = models.StatusDownloading
 	dl.StatusText = fmt.Sprintf("Downloading %d HLS segments...", totalSegs)
 	dl.ResumeCapable = true
+	dl.Downloaded = existingBytes
+	if dl.TotalSize < existingBytes {
+		dl.TotalSize = existingBytes
+	}
 	_ = e.downloadRepo.Update(dl)
 
 	var doneSegs atomic.Int64
+	doneSegs.Store(existingDone)
 	var totalBytes atomic.Int64
+	totalBytes.Store(existingBytes)
 	var keyMu sync.Mutex
 	keyCache := make(map[string][]byte)
 
@@ -717,7 +747,7 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 		defer uiTicker.Stop()
 
 		lastTick := time.Now()
-		var lastB int64
+		lastB := totalBytes.Load()
 		var smoothSpeed float64
 
 		for {
@@ -779,8 +809,12 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 
 	for w := 0; w < numWorkers; w++ {
 		wg.Add(1)
-		go func(workerIdx int, segs []hlsSegment, lc *LiveChunk) {
+		go func(workerIdx int, segs []hlsSegment, totalAssigned int, lc *LiveChunk) {
 			defer wg.Done()
+			if len(segs) == 0 {
+				lc.CompleteHLS()
+				return
+			}
 			lc.SetState(models.ChunkDownloading, "Downloading HLS segments...")
 
 			for i, seg := range segs {
@@ -829,23 +863,30 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 					}
 					raw = stripDisguisedImageHeader(raw)
 
-					segPath := filepath.Join(partsDir, fmt.Sprintf("seg_%06d.part", seg.Index))
-					if wErr := os.WriteFile(segPath, raw, 0o644); wErr != nil {
+					segPath := segPathFor(seg.Index)
+					tmpPath := segPath + ".tmp"
+					if wErr := os.WriteFile(tmpPath, raw, 0o644); wErr != nil {
 						segErr = wErr
+						break
+					}
+					if rErr := os.Rename(tmpPath, segPath); rErr != nil {
+						_ = os.Remove(tmpPath)
+						segErr = rErr
 						break
 					}
 
 					doneSegs.Add(1)
 					totalBytes.Add(int64(len(raw)))
 					curChunkDL := lc.Downloaded() + int64(len(raw))
+					doneInWorker := workerBaseDone[workerIdx] + int64(i+1)
 					var estChunkTotal int64
-					if len(segs) > 0 {
-						avgPerSeg := curChunkDL / int64(i+1)
+					if totalAssigned > 0 && doneInWorker > 0 {
+						avgPerSeg := curChunkDL / doneInWorker
 						if avgPerSeg > 0 {
-							estChunkTotal = avgPerSeg * int64(len(segs))
+							estChunkTotal = avgPerSeg * int64(totalAssigned)
 						}
 					}
-					lc.AddHLSProgress(int64(len(raw)), estChunkTotal, fmt.Sprintf("Segment %d/%d", i+1, len(segs)))
+					lc.AddHLSProgress(int64(len(raw)), estChunkTotal, fmt.Sprintf("Segment %d/%d", workerBaseDone[workerIdx]+int64(i+1), totalAssigned))
 					segErr = nil
 					break
 				}
@@ -859,7 +900,7 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 			}
 
 			lc.CompleteHLS()
-		}(w, workerSegs[w], liveChunks[w])
+		}(w, workerRemaining[w], len(workerAssigned[w]), liveChunks[w])
 	}
 
 	wg.Wait()
@@ -876,6 +917,11 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	dl.Downloaded = finalDownloaded
 
 	if ctx.Err() != nil {
+		if dl.TotalSize < finalDownloaded {
+			dl.TotalSize = finalDownloaded
+		}
+		dl.Downloaded = finalDownloaded
+		_ = e.chunkRepo.BatchUpdateProgress(dl.ID, snaps)
 		e.markHLSPaused(dl)
 		e.emitProgressSnapshot(dl, snaps)
 		return
@@ -975,6 +1021,8 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	} else {
 		dl.TotalSize = finalDownloaded
 	}
+	// Final output is safely in place; segment cache is no longer needed.
+	_ = os.RemoveAll(partsDir)
 
 	completedAt := time.Now().UTC()
 	dl.Status = models.StatusCompleted

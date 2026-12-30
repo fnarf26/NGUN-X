@@ -343,8 +343,6 @@ func (w *ChunkWorkerService) downloadOnce(ctx context.Context, p ChunkWorkParams
 
 func applyRequestHeaders(req *http.Request, headers map[string]string, cookies, userAgent, referer string) {
 	isGoogleVideo := req.URL != nil && strings.Contains(strings.ToLower(req.URL.Hostname()), "googlevideo.com")
-	uaLower := strings.ToLower(userAgent)
-	isMobileYTUA := strings.Contains(uaLower, "com.google.ios.youtube") || strings.Contains(uaLower, "com.google.android.youtube")
 
 	if userAgent != "" {
 		req.Header.Set("User-Agent", userAgent)
@@ -354,16 +352,30 @@ func applyRequestHeaders(req *http.Request, headers map[string]string, cookies, 
 	if cookies != "" && !isGoogleVideo {
 		req.Header.Set("Cookie", cookies)
 	}
-	if referer != "" && !(isGoogleVideo && isMobileYTUA) {
+	if referer != "" && !isGoogleVideo {
 		req.Header.Set("Referer", referer)
 	}
 	for k, v := range headers {
-		if k != "" && v != "" && !strings.HasPrefix(strings.ToUpper(k), "X-NGUNX-") {
+		if k == "" || v == "" {
+			continue
+		}
+		if isGoogleVideo {
+			// Signed googlevideo URLs are self-contained; browser/page headers such as
+			// Origin, Referer, X-Browser-* or X-Sec-CH-* can trigger HTTP 403.
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "x-ngunx-") || strings.HasPrefix(lk, "x-browser-") ||
+				strings.HasPrefix(lk, "x-sec-") || lk == "origin" || lk == "referer" || lk == "cookie" {
+				continue
+			}
+			req.Header.Set(k, v)
+			continue
+		}
+		if !strings.HasPrefix(strings.ToUpper(k), "X-NGUNX-") {
 			req.Header.Set(k, v)
 		}
 	}
 	// Avoid transparent gzip compression distorting Content-Length / byte offsets
-	if req.Header.Get("Accept-Encoding") == "" {
+	if isGoogleVideo || req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "identity")
 	}
 }

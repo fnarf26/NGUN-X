@@ -81,6 +81,9 @@ export interface ProgressSnapshot {
 
 export interface AddDownloadRequest {
   url: string;
+  sourceUrl?: string;
+  preferredFormatId?: string;
+  preferredQuality?: string;
   audioUrl?: string;
   audioSize?: number;
   fileSize?: number;

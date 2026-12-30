@@ -1,8 +1,48 @@
 // NGUN-X Content Script — Minimalist IDM-style Floating Media Bar (Zero-Flicker Shadow DOM)
 (() => {
   const isTopFrame = window.top === window;
-  const ext = typeof browser !== 'undefined' ? browser : chrome;
+  const IS_FIREFOX = typeof browser !== 'undefined';
+  const ext = IS_FIREFOX ? browser : chrome;
   const HOST_ID = 'ngunx-media-overlay-host';
+
+  function sendMsgSafe(message) {
+    return new Promise((resolve) => {
+      try {
+        if (IS_FIREFOX) {
+          ext.runtime
+            .sendMessage(message)
+            .then((resp) => resolve(resp || null))
+            .catch(() => resolve(null));
+        } else {
+          ext.runtime.sendMessage(message, (resp) => {
+            if (ext.runtime.lastError) resolve(null);
+            else resolve(resp || null);
+          });
+        }
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function storageGetSafe(defaults) {
+    return new Promise((resolve) => {
+      try {
+        if (IS_FIREFOX) {
+          ext.storage.local
+            .get(defaults)
+            .then((res) => resolve(res || defaults))
+            .catch(() => resolve(defaults));
+        } else {
+          ext.storage.local.get(defaults, (res) => {
+            resolve(res || defaults);
+          });
+        }
+      } catch {
+        resolve(defaults);
+      }
+    });
+  }
 
   // Relay #EXTM3U playlists captured by page_sniffer.js (works in both top page and iframes)
   window.addEventListener('message', (ev) => {
@@ -540,6 +580,12 @@
 
     rootEl = document.createElement('div');
     rootEl.className = 'wrap';
+    // Isolate NGUN-X UI from aggressive ad/popunder click-jacking listeners on embed player pages (e.g. doodst.pro)
+    for (const evtName of ['click', 'mousedown', 'mouseup', 'pointerdown']) {
+      rootEl.addEventListener(evtName, (e) => {
+        e.stopPropagation();
+      });
+    }
 
     // 1. Persistent Pill
     pillEl = document.createElement('div');
@@ -697,16 +743,18 @@
     addUrlBtn.type = 'button';
     addUrlBtn.className = 'link-btn';
     addUrlBtn.textContent = 'Open in NGUN-X Add URL →';
-    addUrlBtn.addEventListener('click', async () => {
+    addUrlBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const captured = getCombinedMedia();
       const targetParam = !isVideoPage() && captured.length > 0 ? captured[0].url : location.href;
-      const resp = await ext.runtime.sendMessage({
+      const resp = await sendMsgSafe({
         type: 'NGUNX_OPEN_WINDOW',
         mode: 'add-url',
         param: targetParam,
-      }).catch(() => null);
+      });
       if (!resp?.ok) {
-        showToast('Start NGUN-X Desktop first (127.0.0.1:45890)', true);
+        showToast(resp?.error || 'Start NGUN-X Desktop first (127.0.0.1:45890)', true);
       } else {
         dropdownOpen = false;
         render();
@@ -717,7 +765,9 @@
     refreshBtn.type = 'button';
     refreshBtn.className = 'link-btn';
     refreshBtn.textContent = 'Refresh';
-    refreshBtn.addEventListener('click', () => {
+    refreshBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       probedResult = null;
       probeError = '';
       lastPanelKey = '';
@@ -895,6 +945,9 @@
           sendToNgunX(
             {
               url: fmt.url,
+              sourceUrl: probedResult?.media?.sourceUrl || probedResult?.url || location.href,
+              preferredFormatId: fmt.id || '',
+              preferredQuality: fmt.quality || '',
               audioUrl: fmt.audioUrl || '',
               audioSize: fmt.audioSize || 0,
               fileSize: fmt.fileSize || 0,
@@ -1108,12 +1161,12 @@
   }
 
   // Load user preference for floating bar
+  storageGetSafe({ showFloatingBar: true }).then((res) => {
+    overlayEnabled = res?.showFloatingBar !== false;
+    scanDomMedia();
+    render();
+  });
   try {
-    ext.storage.local.get({ showFloatingBar: true }, (res) => {
-      overlayEnabled = res?.showFloatingBar !== false;
-      scanDomMedia();
-      render();
-    });
     ext.storage.onChanged.addListener((changes) => {
       if (changes.showFloatingBar) {
         overlayEnabled = changes.showFloatingBar.newValue !== false;
@@ -1125,17 +1178,12 @@
   }
 
   // Initial fetch of sniffed network media for this tab
-  try {
-    ext.runtime.sendMessage({ type: 'NGUNX_GET_TAB_MEDIA' }, (resp) => {
-      if (ext.runtime.lastError || !resp) return;
-      if (Array.isArray(resp.items)) {
-        networkMedia = resp.items;
-        render();
-      }
-    });
-  } catch {
-    // ignore
-  }
+  sendMsgSafe({ type: 'NGUNX_GET_TAB_MEDIA' }).then((resp) => {
+    if (resp && Array.isArray(resp.items)) {
+      networkMedia = resp.items;
+      render();
+    }
+  });
 
   ext.runtime.onMessage.addListener((msg) => {
     if (msg?.type === 'NGUNX_TAB_MEDIA_UPDATED' && Array.isArray(msg.items)) {

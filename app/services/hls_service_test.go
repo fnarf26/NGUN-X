@@ -5,10 +5,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -240,5 +243,166 @@ func TestHLSQueryTokenInheritanceAndDisguisedJsonURL(t *testing.T) {
 	raw, err := os.ReadFile(rec.SavePath)
 	if err != nil || !strings.Contains(string(raw), "VIDEO_PART_ONEVIDEO_PART_TWO") {
 		t.Fatalf("unexpected output: err=%v len=%d", err, len(raw))
+	}
+}
+
+func TestHLSPauseResumeContinuesFromDownloadedSegments(t *testing.T) {
+	engine, _, dlRepo, _, events, saveDir := setupTestEngine(t)
+
+	const segCount = 8
+	plainSegs := make([][]byte, segCount)
+	for i := range plainSegs {
+		plainSegs[i] = []byte(fmt.Sprintf("HLS_SEGMENT_%02d_PAYLOAD_%s", i, strings.Repeat("X", 48)))
+	}
+
+	var mu sync.Mutex
+	requestCounts := make(map[int]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/media.m3u8" {
+			var sb strings.Builder
+			sb.WriteString("#EXTM3U\n")
+			for i := range plainSegs {
+				sb.WriteString("#EXTINF:4.0,\n")
+				sb.WriteString(fmt.Sprintf("seg%02d.ts\n", i))
+			}
+			sb.WriteString("#EXT-X-ENDLIST\n")
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte(sb.String()))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/seg") && strings.HasSuffix(r.URL.Path, ".ts") {
+			idxStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/seg"), ".ts")
+			idx, err := strconv.Atoi(idxStr)
+			if err != nil || idx < 0 || idx >= segCount {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			requestCounts[idx]++
+			mu.Unlock()
+
+			// Slow every segment so Pause can interrupt the download mid-way.
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(plainSegs[idx])
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	completedCh := make(chan *models.Download, 1)
+	unsub := events.Subscribe(func(event string, data any) {
+		if event == "download:completed" {
+			if dl, ok := data.(*models.Download); ok {
+				select {
+				case completedCh <- dl:
+				default:
+				}
+			}
+		}
+	})
+	defer unsub()
+
+	dl, err := engine.AddDownload(models.AddDownloadRequest{
+		URL:              srv.URL + "/media.m3u8",
+		FileName:         "pause_resume_hls.mp4",
+		SaveDir:          saveDir,
+		Connections:      2,
+		StartImmediately: true,
+		IsHLS:            true,
+	})
+	if err != nil {
+		t.Fatalf("AddDownload HLS failed: %v", err)
+	}
+
+	partsDir := dl.SavePath + ".hls_parts"
+	waitForParts := func(min int) []int {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			entries, _ := os.ReadDir(partsDir)
+			indices := make([]int, 0, len(entries))
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, "seg_") && strings.HasSuffix(name, ".part") {
+					idxStr := strings.TrimSuffix(strings.TrimPrefix(name, "seg_"), ".part")
+					if idx, err := strconv.Atoi(idxStr); err == nil {
+						indices = append(indices, idx)
+					}
+				}
+			}
+			if len(indices) >= min {
+				return indices
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d HLS part files", min)
+		return nil
+	}
+
+	existingBeforePause := waitForParts(2)
+	if err := engine.StopDownload(dl.ID); err != nil {
+		t.Fatalf("StopDownload failed: %v", err)
+	}
+
+	pausedRec, _ := dlRepo.FindByID(dl.ID)
+	if pausedRec == nil || pausedRec.Status != models.StatusPaused {
+		t.Fatalf("expected paused status after StopDownload, got %+v", pausedRec)
+	}
+	if pausedRec.Downloaded <= 0 {
+		t.Fatalf("expected non-zero persisted progress after pause, got %d", pausedRec.Downloaded)
+	}
+	if _, err := os.Stat(partsDir); err != nil {
+		t.Fatalf("expected HLS parts directory to be preserved on pause: %v", err)
+	}
+	if len(existingBeforePause) == 0 || len(existingBeforePause) >= segCount {
+		t.Fatalf("expected partial progress before pause, got %d/%d segments", len(existingBeforePause), segCount)
+	}
+
+	// Resume and wait until the download completes.
+	if err := engine.StartDownload(dl.ID); err != nil {
+		t.Fatalf("StartDownload (resume) failed: %v", err)
+	}
+	select {
+	case fin := <-completedCh:
+		if fin.Status != models.StatusCompleted {
+			t.Fatalf("expected completed status, got %s", fin.Status)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for resumed HLS download to complete")
+	}
+
+	rec, _ := dlRepo.FindByID(dl.ID)
+	if rec == nil || rec.Status != models.StatusCompleted {
+		t.Fatalf("expected DB status completed, got %+v", rec)
+	}
+	outBytes, err := os.ReadFile(rec.SavePath)
+	if err != nil {
+		t.Fatalf("read final HLS output: %v", err)
+	}
+	var want strings.Builder
+	for _, s := range plainSegs {
+		want.Write(s)
+	}
+	if string(outBytes) != want.String() {
+		t.Fatalf("resumed HLS output mismatch: got %d bytes, want %d bytes", len(outBytes), want.Len())
+	}
+
+	// Segments that were already saved before Pause must not be requested again on Resume.
+	mu.Lock()
+	defer mu.Unlock()
+	for _, idx := range existingBeforePause {
+		if requestCounts[idx] != 1 {
+			t.Errorf("segment %d was re-downloaded after resume: requests=%d", idx, requestCounts[idx])
+		}
+	}
+
+	// Parts cache should be cleaned up after successful completion.
+	if _, err := os.Stat(partsDir); !os.IsNotExist(err) {
+		t.Errorf("expected HLS parts dir to be removed after completion, stat err=%v", err)
 	}
 }

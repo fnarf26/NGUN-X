@@ -1,0 +1,235 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"ngun-x/app/models"
+)
+
+func TestPickRequestedYouTubeFormatMatchesInnerTubeSelectionToYtDlp(t *testing.T) {
+	info := &models.MediaInfo{
+		Platform:  "YouTube",
+		Extractor: "ytdlp",
+		Formats: []models.MediaFormat{
+			{
+				ID:            "ytdlp-mp4-136",
+				Quality:       "720p",
+				URL:           "https://rr1---sn-test.googlevideo.com/videoplayback?itag=136&sig=abc",
+				AudioURL:      "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&sig=def",
+				HasVideo:      true,
+				HasAudio:      true,
+				FileSize:      31874541,
+				AudioSize:     3000000,
+				SuggestedName: "video [720p].mp4",
+				Category:      "Video",
+				UserAgent:     "Mozilla/5.0 Chrome/159",
+			},
+			{
+				ID:            "ytdlp-mp4-135",
+				Quality:       "480p",
+				URL:           "https://rr1---sn-test.googlevideo.com/videoplayback?itag=135&sig=ghi",
+				HasVideo:      true,
+				HasAudio:      true,
+				FileSize:      17266253,
+				SuggestedName: "video [480p].mp4",
+				Category:      "Video",
+			},
+			{
+				ID:       "ytdlp-audio-140",
+				Quality:  "129 kbps",
+				URL:      "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&sig=jkl",
+				HasVideo: false,
+				HasAudio: true,
+				FileSize: 3000000,
+				Category: "Music",
+			},
+		},
+	}
+
+	// Popup selected the InnerTube format id "mp4-135" (480p) -> must resolve to yt-dlp itag 135.
+	got := pickRequestedYouTubeFormat(info, "mp4-135", "480p", "https://rr1---sn-itu.googlevideo.com/videoplayback?itag=135")
+	if got == nil || got.ID != "ytdlp-mp4-135" {
+		t.Fatalf("mp4-135 resolved to %+v, want ytdlp-mp4-135", got)
+	}
+
+	// Popup selected progressive/combined format "prog-18" not present -> fall back to quality label.
+	got = pickRequestedYouTubeFormat(info, "prog-18", "720p", "")
+	if got == nil || got.ID != "ytdlp-mp4-136" {
+		t.Fatalf("quality fallback resolved to %+v, want ytdlp-mp4-136", got)
+	}
+
+	// Audio-only selection must map to audio-only yt-dlp format.
+	got = pickRequestedYouTubeFormat(info, "audio-140", "129 kbps", "")
+	if got == nil || got.ID != "ytdlp-audio-140" {
+		t.Fatalf("audio-140 resolved to %+v, want ytdlp-audio-140", got)
+	}
+
+	// Unknown selection falls back to best format.
+	got = pickRequestedYouTubeFormat(info, "", "", "")
+	if got == nil || got.ID != "ytdlp-mp4-136" {
+		t.Fatalf("default fallback resolved to %+v, want ytdlp-mp4-136", got)
+	}
+}
+
+func TestApplyRequestHeadersSanitizesGooglevideo(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://rr1---sn-test.googlevideo.com/videoplayback?itag=136", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{
+		"Origin":                   "https://www.youtube.com",
+		"Referer":                  "https://www.youtube.com/",
+		"X-Browser-Channel":        "stable",
+		"X-Browser-Validation":     "abc",
+		"X-Sec-CH-UA-Not-A-Border": "?1",
+		"X-NGUNX-HLS":              "1",
+		"Accept-Language":          "en-US,en;q=0.9",
+	}
+	applyRequestHeaders(req, headers, "SID=secret", "Mozilla/5.0 Chrome/159", "https://www.youtube.com/watch?v=1iaForya1p0")
+
+	if got := req.Header.Get("User-Agent"); got != "Mozilla/5.0 Chrome/159" {
+		t.Errorf("User-Agent = %q", got)
+	}
+	if got := req.Header.Get("Accept-Encoding"); got != "identity" {
+		t.Errorf("Accept-Encoding = %q, want identity", got)
+	}
+	if got := req.Header.Get("Accept-Language"); got != "en-US,en;q=0.9" {
+		t.Errorf("Accept-Language should be forwarded, got %q", got)
+	}
+	for _, h := range []string{"Origin", "Referer", "X-Browser-Channel", "X-Browser-Validation", "X-Sec-CH-UA-Not-A-Border", "X-NGUNX-HLS", "Cookie"} {
+		if got := req.Header.Get(h); got != "" {
+			t.Errorf("header %s should be stripped for googlevideo, got %q", h, got)
+		}
+	}
+}
+
+func TestApplyRequestHeadersKeepsHeadersForNormalHost(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://e2e.majorplay.net/v/z6/FMYe215yzYud/p/vmwc4280n/data-851414.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{
+		"Origin": "https://z4.idlixku.com",
+	}
+	applyRequestHeaders(req, headers, "SID=abc", "Mozilla/5.0 Chrome/159", "https://z4.idlixku.com/")
+
+	if got := req.Header.Get("Origin"); got != "https://z4.idlixku.com" {
+		t.Errorf("Origin = %q, want forwarded for non-googlevideo", got)
+	}
+	if got := req.Header.Get("Cookie"); got != "SID=abc" {
+		t.Errorf("Cookie = %q, want SID=abc", got)
+	}
+	if got := req.Header.Get("Referer"); got != "https://z4.idlixku.com/" {
+		t.Errorf("Referer = %q", got)
+	}
+}
+
+func TestIsYouTubeAuthExpiredErr(t *testing.T) {
+	ytURL := "https://rr1---sn-test.googlevideo.com/videoplayback?itag=135"
+	if !isYouTubeAuthExpiredErr(ytURL, errors.New("HTTP 403 Forbidden")) {
+		t.Error("expected googlevideo 403 to be treated as expired auth")
+	}
+	if !isYouTubeAuthExpiredErr(ytURL, errors.New("HTTP 410 Gone")) {
+		t.Error("expected googlevideo 410 to be treated as expired auth")
+	}
+	if isYouTubeAuthExpiredErr("https://example.com/file.zip", errors.New("HTTP 403 Forbidden")) {
+		t.Error("non-googlevideo 403 must not be treated as YouTube auth expiry")
+	}
+	if isYouTubeAuthExpiredErr(ytURL, errors.New("HTTP 404 Not Found")) {
+		t.Error("googlevideo 404 must not be treated as expired auth")
+	}
+}
+
+func TestYouTubePreviewFallbackLookup(t *testing.T) {
+	svc := &DownloadEngineService{
+		ytPreviewMap: make(map[string]ytPreviewRef),
+	}
+	previewURL := "https://rr2---sn-uigxxi0ujipnvo-n0cz.googlevideo.com/videoplayback?expire=1798675077&id=o-AGRZEZaEUQG5YCxcXc8P4Ms93pMlsJ1vR0BANXrgpupn&itag=135&c=ANDROID"
+	info := &models.MediaInfo{
+		Platform: "YouTube",
+		Formats: []models.MediaFormat{
+			{
+				ID:      "mp4-135",
+				Quality: "480p",
+				URL:     previewURL,
+			},
+		},
+	}
+
+	svc.recordYouTubePreview("1iaForya1p0", "https://www.youtube.com/watch?v=1iaForya1p0", info)
+
+	// Exact URL match (simulates legacy extension sending preview URL with truncated Referer https://www.youtube.com/)
+	ref, ok := svc.lookupYouTubePreview(previewURL)
+	if !ok {
+		t.Fatalf("expected preview URL to resolve from cache")
+	}
+	if ref.videoID != "1iaForya1p0" || ref.formatID != "mp4-135" || ref.quality != "480p" {
+		t.Fatalf("unexpected ref: %+v", ref)
+	}
+
+	// Same id+itag on different redirect host still matches via identity key
+	altHostURL := "https://rr5---sn-other.googlevideo.com/videoplayback?id=o-AGRZEZaEUQG5YCxcXc8P4Ms93pMlsJ1vR0BANXrgpupn&itag=135"
+	ref2, ok := svc.lookupYouTubePreview(altHostURL)
+	if !ok || ref2.videoID != "1iaForya1p0" || ref2.quality != "480p" {
+		t.Fatalf("expected id+itag identity match, got ok=%v ref=%+v", ok, ref2)
+	}
+}
+
+func TestExtractFromHTMLVideoJSRedirectEmbed(t *testing.T) {
+	mux := http.NewServeMux()
+	var srv *httptest.Server
+
+	mux.HandleFunc("/e/testvideo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Sample Embed Video</title></head><body>
+			<video id="video_player" class="video-js"></video>
+			<script>
+				var staticVideoUrl = "` + srv.URL + `/video/13751";
+				dsplayer.src({ type: "video/mp4", src: staticVideoUrl });
+			</script>
+		</body></html>`))
+	})
+	mux.HandleFunc("/video/13751", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/cdn/final_stream.mp4?sig=abc", http.StatusFound)
+	})
+	mux.HandleFunc("/cdn/final_stream.mp4", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Disposition", `attachment; filename="Talent Sample (1).mp4"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-15/71664789")
+			w.Header().Set("Content-Length", "16")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, 16))
+			return
+		}
+		w.Header().Set("Content-Length", "71664789")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	extractor := NewMediaExtractorService(srv.Client(), NewMP4MuxerService())
+	info, err := extractor.ExtractFromHTML(context.Background(), srv.URL+"/e/testvideo", "", "Mozilla/5.0", "")
+	if err != nil {
+		t.Fatalf("ExtractFromHTML failed: %v", err)
+	}
+	if len(info.Formats) == 0 {
+		t.Fatalf("expected detected format from JS staticVideoUrl")
+	}
+	got := info.Formats[0]
+	if got.FileSize != 71664789 {
+		t.Errorf("FileSize = %d, want 71664789", got.FileSize)
+	}
+	if got.SuggestedName != "Talent Sample (1).mp4" {
+		t.Errorf("SuggestedName = %q, want %q", got.SuggestedName, "Talent Sample (1).mp4")
+	}
+	if got.Container != "mp4" {
+		t.Errorf("Container = %q, want mp4", got.Container)
+	}
+}

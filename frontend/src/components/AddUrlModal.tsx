@@ -169,15 +169,24 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
     setSubmitting(true);
     setProbeError('');
     try {
-      const targetUrl = selectedMediaFormat ? selectedMediaFormat.url : trimmed;
-      const effectiveUA = userAgent.trim() || selectedMediaFormat?.userAgent || undefined;
-      const effectiveReferer = referer.trim() || selectedMediaFormat?.referer || undefined;
+      const isYouTubeMedia =
+        !!probeInfo?.isMediaPage &&
+        !!probeInfo.media &&
+        probeInfo.media.platform?.toLowerCase() === 'youtube';
+      // For YouTube, submit the watch page URL + selected format hint; the backend resolves the
+      // final stream URL through yt-dlp so multi-thread Range chunks and resume never 403.
+      const targetUrl = selectedMediaFormat && !isYouTubeMedia ? selectedMediaFormat.url : trimmed;
+      const effectiveUA = userAgent.trim() || (isYouTubeMedia ? undefined : selectedMediaFormat?.userAgent) || undefined;
+      const effectiveReferer = referer.trim() || (isYouTubeMedia ? trimmed : selectedMediaFormat?.referer) || undefined;
 
       await onSubmit({
         url: targetUrl,
-        audioUrl: selectedMediaFormat?.audioUrl || undefined,
-        audioSize: selectedMediaFormat?.audioSize || undefined,
-        fileSize: selectedMediaFormat?.fileSize || undefined,
+        sourceUrl: isYouTubeMedia ? (probeInfo?.media?.sourceUrl || trimmed) : undefined,
+        preferredFormatId: isYouTubeMedia ? selectedMediaFormat?.id : undefined,
+        preferredQuality: isYouTubeMedia ? selectedMediaFormat?.quality : undefined,
+        audioUrl: isYouTubeMedia ? undefined : selectedMediaFormat?.audioUrl || undefined,
+        audioSize: isYouTubeMedia ? undefined : selectedMediaFormat?.audioSize || undefined,
+        fileSize: isYouTubeMedia ? undefined : selectedMediaFormat?.fileSize || undefined,
         fileName: fileName.trim() || selectedMediaFormat?.suggestedName || undefined,
         saveDir: saveDir.trim() || undefined,
         category: category || selectedMediaFormat?.category || undefined,

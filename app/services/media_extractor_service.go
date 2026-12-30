@@ -91,20 +91,72 @@ func isValidYouTubeID(id string) bool {
 }
 
 // ExtractYouTube resolves downloadable video and audio streams for a YouTube URL.
+// It prefers yt-dlp because InnerTube IOS/ANDROID stream URLs are rejected by
+// YouTube's googlevideo CDN (HTTP 403) on large Range chunks needed for multi-thread/resume.
 func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
 	return s.ExtractYouTubeMode(ctx, rawURL, videoID, cookies, true)
 }
 
-// ExtractYouTubeMode resolves YouTube streams. Preferring yt-dlp (-4) avoids YouTube's
-// InnerTube IOS/ANDROID HTTP 403 restriction on mid-file Range chunks and pause/resume.
+// ExtractYouTubeFast performs a low-latency YouTube metadata/format detection for UI popups.
+// It queries the InnerTube API first (parallel profiles, short timeout) and only falls back to
+// yt-dlp when InnerTube fails. Stream URLs returned here are for preview/selection only;
+// downloads are always re-resolved through yt-dlp (see DownloadEngineService.runTask).
+func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	info, err := s.extractYouTubeInnerTube(ctx, rawURL, videoID, cookies)
+	if err == nil && info != nil && len(info.Formats) > 0 {
+		return info, nil
+	}
+	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
+	// Fast path: only use an already-installed yt-dlp so probing never blocks on binary provisioning
+	// (startup warms yt-dlp asynchronously via MediaToolService.EnsureYtDlpAsync).
+	if ytInfo, ytErr := s.extractViaYtDlpWithProvision(ctx, cleanWatchURL, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+		return ytInfo, nil
+	} else if err == nil {
+		err = ytErr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w (tip: provide browser Cookies in Advanced Headers or install yt-dlp on PATH for full YouTube support)", err)
+	}
+	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
+}
+
+// ExtractYouTubeMode resolves YouTube streams.
+// preferYtDlp=true is strict: it ONLY returns yt-dlp-resolved stream URLs (safe for Range/resume)
+// and never silently falls back to InnerTube URLs that fail with HTTP 403 on mid-file chunks.
 func (s *MediaExtractorService) ExtractYouTubeMode(ctx context.Context, rawURL, videoID, cookies string, preferYtDlp bool) (*models.MediaInfo, error) {
 	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
 	if preferYtDlp {
-		if ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+		ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL)
+		if err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 			return ytInfo, nil
 		}
+		if err == nil {
+			err = fmt.Errorf("yt-dlp returned no formats")
+		}
+		return nil, fmt.Errorf("resolve YouTube stream via yt-dlp: %w", err)
 	}
 
+	info, err := s.extractYouTubeInnerTube(ctx, rawURL, videoID, cookies)
+	if err == nil && info != nil && len(info.Formats) > 0 {
+		return info, nil
+	}
+
+	// Fallback to yt-dlp for age-restricted / ciphered streams
+	if ytInfo, ytErr := s.extractViaYtDlp(ctx, cleanWatchURL); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+		return ytInfo, nil
+	} else if ytErr != nil && err == nil {
+		err = ytErr
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("%w (tip: provide browser Cookies in Advanced Headers or install yt-dlp on PATH for full YouTube support)", err)
+	}
+	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
+}
+
+// extractYouTubeInnerTube queries IOS and ANDROID InnerTube clients in parallel and returns
+// the first successful player response (typically ~1s total instead of 2x sequential timeouts).
+func (s *MediaExtractorService) extractYouTubeInnerTube(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
 	type ytClientProfile struct {
 		name      string
 		clientCtx map[string]any
@@ -145,31 +197,42 @@ func (s *MediaExtractorService) ExtractYouTubeMode(ctx context.Context, rawURL, 
 		},
 	}
 
-	// Fast path: try pure-Go InnerTube API first (~1-2s, avoids slow Python/yt-dlp startup)
-	var lastErr error
+	subCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	type ytResult struct {
+		info *models.MediaInfo
+		err  error
+	}
+	resCh := make(chan ytResult, len(profiles))
 	for _, prof := range profiles {
-		subCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		info, err := s.fetchInnerTube(subCtx, rawURL, videoID, cookies, prof.clientCtx, prof.userAgent, prof.clientID, prof.version)
-		cancel()
-		if err == nil && info != nil && len(info.Formats) > 0 {
-			return info, nil
-		}
-		lastErr = err
+		go func(p ytClientProfile) {
+			info, err := s.fetchInnerTube(subCtx, rawURL, videoID, cookies, p.clientCtx, p.userAgent, p.clientID, p.version)
+			resCh <- ytResult{info: info, err: err}
+		}(prof)
 	}
 
-	// Fallback to yt-dlp for age-restricted / ciphered streams
-	if !preferYtDlp {
-		if ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL); err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
-			return ytInfo, nil
-		} else if err != nil && lastErr == nil {
-			lastErr = err
+	var lastErr error
+	for i := 0; i < len(profiles); i++ {
+		select {
+		case <-subCtx.Done():
+			if lastErr == nil {
+				lastErr = subCtx.Err()
+			}
+			return nil, lastErr
+		case res := <-resCh:
+			if res.err == nil && res.info != nil && len(res.info.Formats) > 0 {
+				return res.info, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
 		}
 	}
-
-	if lastErr != nil {
-		return nil, fmt.Errorf("%w (tip: provide browser Cookies in Advanced Headers or install yt-dlp on PATH for full YouTube support)", lastErr)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("YouTube InnerTube returned no streams")
 	}
-	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
+	return nil, lastErr
 }
 
 type innerTubeResponse struct {
@@ -523,50 +586,77 @@ func (s *MediaExtractorService) ExtractFromHTML(
 		return nil, fmt.Errorf("no embedded video found on page")
 	}
 
+	// Forward cookies set by the embed page (e.g. Laravel/Cloudflare session cookies) to media probes
+	probeCookies := cookies
+	if setCookies := resp.Cookies(); len(setCookies) > 0 {
+		parts := make([]string, 0, len(setCookies)+1)
+		if probeCookies != "" {
+			parts = append(parts, probeCookies)
+		}
+		for _, sc := range setCookies {
+			if sc.Name != "" && sc.Value != "" {
+				parts = append(parts, sc.Name+"="+sc.Value)
+			}
+		}
+		probeCookies = strings.Join(parts, "; ")
+	}
+
 	formats := make([]models.MediaFormat, 0, len(candidates))
-	for i, mediaURL := range candidates {
+	for _, mediaURL := range candidates {
 		if IsHLSURL(mediaURL) {
-			if hlsRes, hErr := s.ProbeHLS(ctx, mediaURL, title, nil, cookies, userAgent, rawURL); hErr == nil && hlsRes != nil && hlsRes.Media != nil {
+			if hlsRes, hErr := s.ProbeHLS(ctx, mediaURL, title, nil, probeCookies, userAgent, rawURL); hErr == nil && hlsRes != nil && hlsRes.Media != nil {
 				formats = append(formats, hlsRes.Media.Formats...)
 				continue
 			}
 		}
-		ext := detectMediaExt(mediaURL)
+
+		// Probe stream via HEAD with GET Range=0-15 fallback (resolves 302 chains, true size, Content-Disposition, and MIME type)
+		hasClassicExt := hasDirectMediaExt(mediaURL)
+		probedSize, probedCT, probedName, probedFinalURL := s.probeHTMLMediaCandidate(ctx, mediaURL, probeCookies, userAgent, rawURL)
+		if IsHLSContentType(probedCT) || IsHLSURL(probedFinalURL) {
+			hlsTarget := probedFinalURL
+			if hlsTarget == "" {
+				hlsTarget = mediaURL
+			}
+			if hlsRes, hErr := s.ProbeHLS(ctx, hlsTarget, title, nil, probeCookies, userAgent, rawURL); hErr == nil && hlsRes != nil && hlsRes.Media != nil {
+				formats = append(formats, hlsRes.Media.Formats...)
+				continue
+			}
+		}
+		// For extensionless JS player URLs (e.g. /video/13751), require confirmed media Content-Type or media filename
+		if !hasClassicExt && !isMediaProbeResponse(probedCT, probedFinalURL, probedName) {
+			continue
+		}
+
+		resolvedURL := mediaURL
+		if probedFinalURL != "" && (hasDirectMediaExt(probedFinalURL) || isMediaProbeResponse(probedCT, probedFinalURL, probedName)) {
+			resolvedURL = probedFinalURL
+		}
+
+		ext := detectMediaExtFromProbe(resolvedURL, probedCT, probedName)
 		cat := "Video"
 		hasVideo := true
 		if ext == "mp3" || ext == "m4a" || ext == "wav" || ext == "ogg" || ext == "flac" {
 			cat = "Music"
 			hasVideo = false
 		}
-		fileName := utils.ExtractFileName(mediaURL, "")
-		if !strings.Contains(fileName, ".") {
+		fileName := probedName
+		if fileName == "" {
+			fileName = utils.ExtractFileName(resolvedURL, "")
+		}
+		if fileName == "" || !strings.Contains(fileName, ".") {
 			fileName = fmt.Sprintf("%s.%s", safeTitle, ext)
 		}
+		fileName = utils.SanitizeFileName(fileName)
 
-		// Quick HEAD check for size (best-effort, short timeout)
-		var size int64
-		if headCtx, cancel := context.WithTimeout(ctx, 4*time.Second); true {
-			if hreq, err := http.NewRequestWithContext(headCtx, http.MethodHead, mediaURL, nil); err == nil {
-				if userAgent != "" {
-					hreq.Header.Set("User-Agent", userAgent)
-				}
-				hreq.Header.Set("Referer", rawURL)
-				if hresp, err := s.client.Do(hreq); err == nil {
-					size = hresp.ContentLength
-					_ = hresp.Body.Close()
-				}
-			}
-			cancel()
-		}
-
-		label := fmt.Sprintf("Detected %s Stream #%d", strings.ToUpper(ext), i+1)
+		label := fmt.Sprintf("Detected %s Stream #%d", strings.ToUpper(ext), len(formats)+1)
 		formats = append(formats, models.MediaFormat{
-			ID:            fmt.Sprintf("web-%d", i+1),
+			ID:            fmt.Sprintf("web-%d", len(formats)+1),
 			Label:         label,
 			Quality:       strings.ToUpper(ext),
 			Container:     ext,
-			URL:           mediaURL,
-			FileSize:      size,
+			URL:           resolvedURL,
+			FileSize:      probedSize,
 			HasVideo:      hasVideo,
 			HasAudio:      true,
 			NeedsMux:      false,
@@ -575,6 +665,9 @@ func (s *MediaExtractorService) ExtractFromHTML(
 			UserAgent:     userAgent,
 			Referer:       rawURL,
 		})
+	}
+	if len(formats) == 0 {
+		return nil, fmt.Errorf("no embedded video found on page")
 	}
 
 	return &models.MediaInfo{
@@ -605,7 +698,16 @@ func (s *MediaExtractorService) findOrProvisionYtDlp(ctx context.Context) string
 
 // extractViaYtDlp invokes yt-dlp (auto-provisioning it if missing) to support YouTube + 1000+ video sites.
 func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL string) (*models.MediaInfo, error) {
-	bin := s.findOrProvisionYtDlp(ctx)
+	return s.extractViaYtDlpWithProvision(ctx, rawURL, true)
+}
+
+func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context, rawURL string, provision bool) (*models.MediaInfo, error) {
+	bin := ""
+	if provision {
+		bin = s.findOrProvisionYtDlp(ctx)
+	} else if s.mediaTools != nil {
+		bin = s.mediaTools.FindYtDlp()
+	}
 	if bin == "" {
 		return nil, fmt.Errorf("yt-dlp not available")
 	}
@@ -902,12 +1004,16 @@ func shortVideoCodec(mimeType string) string {
 }
 
 var (
-	reTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	reMetaProp    = regexp.MustCompile(`(?is)<meta[^>]+(?:property|name)=["']([^"']+)["'][^>]+content=["']([^"']+)["']`)
-	reMetaRev     = regexp.MustCompile(`(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']([^"']+)["']`)
-	reVideoSrc    = regexp.MustCompile(`(?is)<(?:video|source)[^>]+src=["']([^"']+)["']`)
-	reIframeSrc   = regexp.MustCompile(`(?is)<iframe[^>]+src=["']([^"']+)["']`)
-	reDirectMedia = regexp.MustCompile(`(?i)https?:\\?/\\?/[^\s"'<>\\]+\.(?:m3u8|mp4|webm|mkv|mov|m4a|mp3)(?:\?[^\s"'<>\\]*)?`)
+	reTitleTag       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reMetaProp       = regexp.MustCompile(`(?is)<meta[^>]+(?:property|name)=["']([^"']+)["'][^>]+content=["']([^"']+)["']`)
+	reMetaRev        = regexp.MustCompile(`(?is)<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']([^"']+)["']`)
+	reVideoSrc       = regexp.MustCompile(`(?is)<(?:video|source)[^>]+src=["']([^"']+)["']`)
+	reIframeSrc      = regexp.MustCompile(`(?is)<iframe[^>]+src=["']([^"']+)["']`)
+	reDirectMedia    = regexp.MustCompile(`(?i)https?:\\?/\\?/[^\s"'<>\\]+\.(?:m3u8|mp4|webm|mkv|mov|m4a|mp3)(?:\?[^\s"'<>\\]*)?`)
+	reJSVideoVarURL  = regexp.MustCompile(`(?i)\b(?:var|let|const)\s+[a-zA-Z0-9_$]*(?:video|stream|media|mp4|hls|play|source)[a-zA-Z0-9_$]*\s*=\s*["']((?:https?:\\?/\\?/|/)[^\s"'<>\\]+)["']`)
+	reJSPlayerSrcURL = regexp.MustCompile(`(?is)(?:\.src\s*\(\s*\{[^}]{0,300}?\bsrc|\bsources?\s*:\s*\[\s*\{[^}]{0,300}?\b(?:src|file)|\btype\s*:\s*["'](?:video|audio|application/x-mpegurl|application/vnd\.apple\.mpegurl)[^"']*["'][^}]{0,200}?\b(?:src|file))\s*:\s*["']((?:https?:\\?/\\?/|/)[^\s"'<>\\]+)["']`)
+	reJSPlayerSrcVar = regexp.MustCompile(`(?is)\.src\s*\(\s*\{[^}]{0,300}?\bsrc\s*:\s*([a-zA-Z_$][a-zA-Z0-9_$]*)`)
+	reJSStringAssign = regexp.MustCompile(`\b(?:var|let|const)?\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*["']((?:https?:\\?/\\?/|/)[^\s"'<>\\]+)["']`)
 )
 
 func (s *MediaExtractorService) probeIframeEmbeds(
@@ -1030,10 +1136,155 @@ func collectHTMLMediaURLs(page string, baseURL *url.URL) []string {
 		add(raw)
 	}
 
+	// Detect JS-configured Video.js / JWPlayer / embed video endpoints (including extensionless redirect URLs like /video/13751)
+	for _, m := range reJSPlayerSrcURL.FindAllStringSubmatch(page, 10) {
+		add(m[1])
+	}
+	for _, m := range reJSVideoVarURL.FindAllStringSubmatch(page, 10) {
+		add(m[1])
+	}
+	if varRefs := reJSPlayerSrcVar.FindAllStringSubmatch(page, 6); len(varRefs) > 0 {
+		assigns := make(map[string]string)
+		for _, am := range reJSStringAssign.FindAllStringSubmatch(page, 80) {
+			if _, exists := assigns[am[1]]; !exists {
+				assigns[am[1]] = am[2]
+			}
+		}
+		for _, vr := range varRefs {
+			if u, ok := assigns[vr[1]]; ok {
+				add(u)
+			}
+		}
+	}
+
 	if len(out) > 12 {
 		out = out[:12]
 	}
 	return out
+}
+
+func (s *MediaExtractorService) probeHTMLMediaCandidate(
+	ctx context.Context,
+	mediaURL, cookies, userAgent, referer string,
+) (size int64, contentType, fileName, finalURL string) {
+	doProbe := func(method string) (int64, string, string, string, bool) {
+		pCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(pCtx, method, mediaURL, nil)
+		if err != nil {
+			return 0, "", "", "", false
+		}
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
+		if cookies != "" {
+			req.Header.Set("Cookie", cookies)
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		if method == http.MethodGet {
+			req.Header.Set("Range", "bytes=0-15")
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return 0, "", "", "", false
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode >= 400 {
+			return 0, "", "", "", false
+		}
+
+		ct := resp.Header.Get("Content-Type")
+		if method == http.MethodGet {
+			headBuf, _ := io.ReadAll(io.LimitReader(resp.Body, 32))
+			if strings.HasPrefix(strings.TrimSpace(string(headBuf)), "#EXTM3U") {
+				ct = "application/vnd.apple.mpegurl"
+			}
+		}
+
+		sz := resp.ContentLength
+		if resp.StatusCode == http.StatusPartialContent {
+			if cr := resp.Header.Get("Content-Range"); cr != "" {
+				if total := parseContentRangeTotal(cr); total > 0 {
+					sz = total
+				}
+			}
+		}
+		fURL := resp.Request.URL.String()
+		disp := resp.Header.Get("Content-Disposition")
+		fName := ""
+		if disp != "" {
+			fName = utils.ExtractFileName(fURL, disp)
+		}
+		return sz, ct, fName, fURL, true
+	}
+
+	sz, ct, name, fURL, ok := doProbe(http.MethodHead)
+	if !ok || sz <= 0 || !isMediaProbeResponse(ct, fURL, name) {
+		if gSz, gCT, gName, gFinal, gOK := doProbe(http.MethodGet); gOK {
+			if !ok || gSz > 0 || isMediaProbeResponse(gCT, gFinal, gName) {
+				return gSz, gCT, gName, gFinal
+			}
+		}
+	}
+	return sz, ct, name, fURL
+}
+
+func hasDirectMediaExt(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	ext := strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
+	switch ext {
+	case "m3u8", "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "wav", "ogg", "flac":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMediaProbeResponse(contentType, finalURL, fileName string) bool {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	if strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") || IsHLSContentType(ct) {
+		return true
+	}
+	if ct == "application/octet-stream" && (hasDirectMediaExt(finalURL) || hasDirectMediaExt("https://x/"+fileName)) {
+		return true
+	}
+	return hasDirectMediaExt(finalURL)
+}
+
+func detectMediaExtFromProbe(rawURL, contentType, fileName string) string {
+	if fileName != "" {
+		if ext := strings.TrimPrefix(strings.ToLower(path.Ext(fileName)), "."); ext != "" {
+			switch ext {
+			case "m3u8", "mp4", "m4v", "webm", "mkv", "mov", "m4a", "mp3", "wav", "ogg", "flac":
+				return ext
+			}
+		}
+	}
+	if hasDirectMediaExt(rawURL) {
+		return detectMediaExt(rawURL)
+	}
+	ct := strings.ToLower(contentType)
+	switch {
+	case strings.Contains(ct, "mpegurl"):
+		return "m3u8"
+	case strings.Contains(ct, "webm"):
+		return "webm"
+	case strings.Contains(ct, "mpeg"), strings.Contains(ct, "mp3"):
+		return "mp3"
+	case strings.Contains(ct, "audio/mp4"), strings.Contains(ct, "m4a"):
+		return "m4a"
+	case strings.Contains(ct, "ogg"):
+		return "ogg"
+	default:
+		return "mp4"
+	}
 }
 
 func resolveRelativeURL(base *url.URL, ref string) string {

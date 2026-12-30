@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="${1:-1.2.0}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN_PATH="$ROOT/build/bin/ngun-x"
+RELEASE_DIR="$ROOT/build/release"
+STAGE_NAME="NGUN-X-v${VERSION}-linux-amd64"
+STAGE_DIR="$RELEASE_DIR/$STAGE_NAME"
+TAR_PATH="$RELEASE_DIR/${STAGE_NAME}.tar.gz"
+
+if [[ ! -f "$BIN_PATH" ]]; then
+  echo "ngun-x binary not found at $BIN_PATH. Run 'wails build -tags webkit2_41' first." >&2
+  exit 1
+fi
+
+rm -rf "$STAGE_DIR" "$TAR_PATH"
+mkdir -p "$STAGE_DIR/extension"
+
+cp "$BIN_PATH" "$STAGE_DIR/ngun-x"
+chmod +x "$STAGE_DIR/ngun-x"
+cp "$ROOT/build/appicon.png" "$STAGE_DIR/ngun-x.png"
+
+cp -r "$ROOT/extension/chrome" "$STAGE_DIR/extension/"
+cp -r "$ROOT/extension/firefox" "$STAGE_DIR/extension/"
+cp "$ROOT/extension/README.md" "$STAGE_DIR/extension/"
+
+cat > "$STAGE_DIR/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_DIR="${HOME}/.local/bin"
+APP_DIR="${HOME}/.local/share/applications"
+ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
+
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+
+install -m 755 "$HERE/ngun-x" "$BIN_DIR/ngun-x"
+install -m 644 "$HERE/ngun-x.png" "$ICON_DIR/ngun-x.png"
+
+cat > "$APP_DIR/ngun-x.desktop" <<DESKTOP
+[Desktop Entry]
+Name=NGUN-X Download Manager
+Comment=High-Speed Multi-Threaded Download Manager
+Exec=${BIN_DIR}/ngun-x
+Icon=ngun-x
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;
+StartupWMClass=ngun-x
+DESKTOP
+
+chmod +x "$APP_DIR/ngun-x.desktop"
+"$BIN_DIR/ngun-x" --register-native-host || true
+update-desktop-database "$APP_DIR" 2>/dev/null || true
+
+echo "NGUN-X installed to ${BIN_DIR}/ngun-x"
+echo "Native Messaging host registered for Chrome, Edge, Brave, and Firefox."
+echo "Make sure ${BIN_DIR} is in your PATH, or launch NGUN-X from your application menu."
+EOF
+chmod +x "$STAGE_DIR/install.sh"
+
+cat > "$STAGE_DIR/uninstall.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+rm -f "${HOME}/.local/bin/ngun-x"
+rm -f "${HOME}/.local/share/applications/ngun-x.desktop"
+rm -f "${HOME}/.local/share/icons/hicolor/512x512/apps/ngun-x.png"
+update-desktop-database "${HOME}/.local/share/applications" 2>/dev/null || true
+
+echo "NGUN-X removed."
+EOF
+chmod +x "$STAGE_DIR/uninstall.sh"
+
+cat > "$STAGE_DIR/README.txt" <<EOF
+NGUN-X v${VERSION} — Linux (amd64) Bundle
+======================================
+
+1. Quick Install (Recommended):
+   ./install.sh
+
+   This installs:
+   - ~/.local/bin/ngun-x
+   - Desktop shortcut (~/.local/share/applications/ngun-x.desktop)
+   - Native Messaging host registration for browser auto-launch
+
+2. Direct Portable Run:
+   ./ngun-x
+
+3. System Runtime Dependencies (Ubuntu / Debian):
+   sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0
+   (Optional for YouTube / 1000+ video sites auto-extraction: yt-dlp, ffmpeg — NGUN-X also auto-provisions yt-dlp)
+
+4. Browser Extensions:
+   - Chrome / Edge / Brave: chrome://extensions -> Developer mode -> Load unpacked -> extension/chrome
+   - Mozilla Firefox: about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> extension/firefox/manifest.json
+EOF
+
+tar -C "$RELEASE_DIR" -czf "$TAR_PATH" "$STAGE_NAME"
+rm -rf "$STAGE_DIR"
+
+echo "Created: $TAR_PATH ($(du -h "$TAR_PATH" | cut -f1))"

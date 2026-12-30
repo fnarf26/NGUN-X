@@ -28,6 +28,14 @@ type cachedProbe struct {
 	expiresAt time.Time
 }
 
+type ytPreviewRef struct {
+	sourceURL string
+	videoID   string
+	formatID  string
+	quality   string
+	expiresAt time.Time
+}
+
 type activeTask struct {
 	download *models.Download
 	chunks   []*LiveChunk
@@ -41,12 +49,12 @@ type activeTask struct {
 // DownloadEngineService coordinates probing, multi-threaded downloading,
 // pause/resume persistence, rate limiting, and real-time UI progress events.
 type DownloadEngineService struct {
-	appCfg        config.AppConfig
-	dlCfg         config.DownloaderConfig
-	downloadRepo  *repositories.DownloadRepository
-	chunkRepo     *repositories.ChunkRepository
-	categoryRepo  *repositories.CategoryRepository
-	settingRepo   *repositories.SettingRepository
+	appCfg         config.AppConfig
+	dlCfg          config.DownloaderConfig
+	downloadRepo   *repositories.DownloadRepository
+	chunkRepo      *repositories.ChunkRepository
+	categoryRepo   *repositories.CategoryRepository
+	settingRepo    *repositories.SettingRepository
 	speedLimiter   *SpeedLimiterService
 	assembler      *FileAssemblerService
 	worker         *ChunkWorkerService
@@ -54,13 +62,15 @@ type DownloadEngineService struct {
 	mp4Muxer       *MP4MuxerService
 	mediaExtractor *MediaExtractorService
 	events         *EventBus
-	httpClient    *http.Client
-	probeClient   *http.Client
+	httpClient     *http.Client
+	probeClient    *http.Client
 
 	mu             sync.RWMutex
 	active         map[string]*activeTask
 	probeCacheMu   sync.RWMutex
 	probeCache     map[string]cachedProbe
+	ytPreviewMu    sync.RWMutex
+	ytPreviewMap   map[string]ytPreviewRef
 	hlsManifestMu  sync.RWMutex
 	hlsManifests   map[string]string
 	onTaskFinished func(downloadID, queueName string)
@@ -127,6 +137,7 @@ func NewDownloadEngineService(
 		probeClient:    probeClient,
 		active:         make(map[string]*activeTask),
 		probeCache:     make(map[string]cachedProbe),
+		ytPreviewMap:   make(map[string]ytPreviewRef),
 		hlsManifests:   make(map[string]string),
 	}
 }
@@ -175,9 +186,11 @@ func (e *DownloadEngineService) ProbeURL(
 		userAgent = settings.UserAgent
 	}
 
-	// 1. Direct YouTube URL detection -> extract real video/audio streams instead of watch.html
+	// 1. Direct YouTube URL detection -> fast InnerTube metadata for UI selection.
+	// Stream URLs shown here are preview-only; actual downloads are re-resolved through yt-dlp
+	// in AddDownload (see resolveYouTubeRequest) so large Range chunks and resume never hit 403.
 	if videoID, ok := e.mediaExtractor.IsYouTubeURL(rawURL); ok {
-		info, err := e.mediaExtractor.ExtractYouTube(ctx, rawURL, videoID, cookies)
+		info, err := e.mediaExtractor.ExtractYouTubeFast(ctx, rawURL, videoID, cookies)
 		if err != nil {
 			return nil, fmt.Errorf("detect YouTube video: %w", err)
 		}
@@ -194,6 +207,7 @@ func (e *DownloadEngineService) ProbeURL(
 			IsMediaPage:   true,
 			Media:         info,
 		}
+		e.recordYouTubePreview(videoID, rawURL, info)
 		e.probeCacheMu.Lock()
 		e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
 		e.probeCacheMu.Unlock()
@@ -377,7 +391,10 @@ func parseContentRangeTotal(header string) int64 {
 // AddDownload probes metadata (best-effort), creates a persisted Download record, and optionally starts it.
 func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*models.Download, error) {
 	req.URL = strings.TrimSpace(req.URL)
-	if req.URL == "" {
+	req.SourceURL = strings.TrimSpace(req.SourceURL)
+	req.PreferredFormatID = strings.TrimSpace(req.PreferredFormatID)
+	req.PreferredQuality = strings.TrimSpace(req.PreferredQuality)
+	if req.URL == "" && req.SourceURL == "" {
 		return nil, fmt.Errorf("download URL is required")
 	}
 
@@ -397,10 +414,67 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 	totalSize := req.FileSize
 	resumeCapable := totalSize > 0
 
+	// YouTube: resolve the final stream URL strictly through yt-dlp so multi-thread Range
+	// requests and pause/resume never hit the InnerTube googlevideo HTTP 403 restriction.
+	// Probe popups only return fast InnerTube preview URLs, which must never be persisted.
+	youtubeSourceURL := ""
+	youtubeVideoID := ""
+	if id, ok := e.mediaExtractor.IsYouTubeURL(req.SourceURL); ok && id != "" {
+		youtubeSourceURL, youtubeVideoID = req.SourceURL, id
+	} else if id, ok := e.mediaExtractor.IsYouTubeURL(req.URL); ok && id != "" {
+		youtubeSourceURL, youtubeVideoID = req.URL, id
+	} else if strings.Contains(strings.ToLower(req.URL), "googlevideo.com") {
+		if id, ok := e.mediaExtractor.IsYouTubeURL(req.Referer); ok && id != "" {
+			youtubeSourceURL, youtubeVideoID = req.Referer, id
+		} else if ref, found := e.lookupYouTubePreview(req.URL); found {
+			youtubeSourceURL, youtubeVideoID = ref.sourceURL, ref.videoID
+			if req.PreferredFormatID == "" {
+				req.PreferredFormatID = ref.formatID
+			}
+			if req.PreferredQuality == "" {
+				req.PreferredQuality = ref.quality
+			}
+		}
+	}
+	if req.URL == "" && req.SourceURL != "" {
+		req.URL = req.SourceURL
+		finalURL = req.SourceURL
+	}
+	isYTResolved := false
+	if youtubeVideoID != "" {
+		resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 90*time.Second)
+		info, ytErr := e.mediaExtractor.ExtractYouTube(resolveCtx, youtubeSourceURL, youtubeVideoID, req.Cookies)
+		cancelResolve()
+		if ytErr != nil {
+			return nil, fmt.Errorf("resolve YouTube stream: %w", ytErr)
+		}
+		matched := pickRequestedYouTubeFormat(info, req.PreferredFormatID, req.PreferredQuality, req.URL)
+		if matched == nil || matched.URL == "" {
+			return nil, fmt.Errorf("no matching YouTube format found for %s", youtubeVideoID)
+		}
+		canonicalWatchURL := "https://www.youtube.com/watch?v=" + youtubeVideoID
+		req.URL = canonicalWatchURL
+		finalURL = matched.URL
+		audioURL = matched.AudioURL
+		audioSize = matched.AudioSize
+		totalSize = matched.FileSize
+		resumeCapable = true
+		if matched.UserAgent != "" {
+			ua = matched.UserAgent
+		}
+		referer = canonicalWatchURL
+		if fileName == "" {
+			fileName = matched.SuggestedName
+		}
+		if strings.TrimSpace(req.Category) == "" && matched.Category != "" {
+			req.Category = matched.Category
+		}
+		isYTResolved = true
+	}
+
 	// Skip redundant synchronous HEAD/Range probe when caller already provides pre-probed stream metadata
-	_, isYTPage := e.mediaExtractor.IsYouTubeURL(req.URL)
 	isHLSReq := req.IsHLS || req.HLSManifest != "" || IsHLSURL(req.URL)
-	needsSyncProbe := (!req.OpenWindow && !isHLSReq && totalSize <= 0) || fileName == "" || isYTPage || isKnownVideoPlatform(req.URL)
+	needsSyncProbe := !isYTResolved && ((!req.OpenWindow && !isHLSReq && totalSize <= 0) || fileName == "" || isKnownVideoPlatform(req.URL))
 	if needsSyncProbe {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
@@ -455,16 +529,19 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 	}
 
 	saveDir := strings.TrimSpace(req.SaveDir)
-	if saveDir == "" {
+	isDefaultDir := saveDir == "" || filepath.Clean(saveDir) == filepath.Clean(settings.DefaultSaveDir)
+	if isDefaultDir {
 		saveDir = settings.DefaultSaveDir
 		// Check category-specific custom save dir
+		hasCustomCatDir := false
 		for _, c := range cats {
 			if c.Name == category && strings.TrimSpace(c.SaveDir) != "" {
 				saveDir = c.SaveDir
+				hasCustomCatDir = true
 				break
 			}
 		}
-		if settings.CategorizeSubfolders && category != "" {
+		if !hasCustomCatDir && settings.CategorizeSubfolders && category != "" {
 			saveDir = filepath.Join(saveDir, category)
 		}
 	}
@@ -494,6 +571,13 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 
 	headersCopy := make(map[string]string, len(req.Headers)+1)
 	for k, v := range req.Headers {
+		if isYTResolved {
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "x-browser-") || strings.HasPrefix(lk, "x-sec-") ||
+				lk == "origin" || lk == "referer" || lk == "cookie" {
+				continue
+			}
+		}
 		headersCopy[k] = v
 	}
 	if isHLSReq {
@@ -558,6 +642,119 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 	}
 
 	return dl, nil
+}
+
+// pickRequestedYouTubeFormat selects the resolved yt-dlp format matching the format the user
+// picked in the fast InnerTube popup (by format ID / itag, then quality label, then best).
+func pickRequestedYouTubeFormat(info *models.MediaInfo, preferredID, preferredQuality, fallbackURL string) *models.MediaFormat {
+	if info == nil || len(info.Formats) == 0 {
+		return nil
+	}
+	if preferredID != "" {
+		for i := range info.Formats {
+			if info.Formats[i].ID == preferredID {
+				return &info.Formats[i]
+			}
+		}
+	}
+	wantItag, wantAudioOnly, wantVideoOnly := itagHintFromFormatID(preferredID)
+	if wantItag == "" && fallbackURL != "" {
+		if u, err := url.Parse(fallbackURL); err == nil {
+			wantItag = u.Query().Get("itag")
+		}
+	}
+	if wantItag != "" {
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if formatItag(f) != wantItag {
+				continue
+			}
+			if wantAudioOnly && f.HasVideo {
+				continue
+			}
+			if wantVideoOnly && !f.HasVideo {
+				continue
+			}
+			return f
+		}
+	}
+	pq := strings.TrimSpace(preferredQuality)
+	if pq != "" {
+		if strings.Contains(strings.ToLower(pq), "kbps") || wantAudioOnly {
+			var firstAudio *models.MediaFormat
+			for i := range info.Formats {
+				f := &info.Formats[i]
+				if f.HasVideo || !f.HasAudio {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(f.Quality), pq) {
+					return f
+				}
+				if firstAudio == nil {
+					firstAudio = f
+				}
+			}
+			if firstAudio != nil {
+				return firstAudio
+			}
+		}
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if f.HasVideo && f.HasAudio && strings.EqualFold(strings.TrimSpace(f.Quality), pq) {
+				return f
+			}
+		}
+		for i := range info.Formats {
+			f := &info.Formats[i]
+			if f.HasVideo && strings.EqualFold(strings.TrimSpace(f.Quality), pq) {
+				return f
+			}
+		}
+	}
+	return PickBestFormat(info)
+}
+
+// itagHintFromFormatID extracts the YouTube itag from popup/format IDs such as
+// "mp4-136", "prog-18", "audio-140", "ytdlp-mp4-136", "ytdlp-18", "ytdlp-audio-140".
+func itagHintFromFormatID(id string) (itag string, audioOnly bool, videoOnly bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return "", false, false
+	}
+	audioOnly = strings.HasPrefix(id, "audio-") || strings.HasPrefix(id, "ytdlp-audio-")
+	if audioOnly {
+		id = strings.TrimPrefix(id, "ytdlp-audio-")
+		id = strings.TrimPrefix(id, "audio-")
+	} else {
+		for _, p := range []string{"ytdlp-mp4-", "ytdlp-", "mp4-", "prog-", "yt-"} {
+			if strings.HasPrefix(id, p) {
+				id = strings.TrimPrefix(id, p)
+				break
+			}
+		}
+	}
+	if id == "" {
+		return "", audioOnly, false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return "", audioOnly, false
+		}
+	}
+	return id, audioOnly, false
+}
+
+func formatItag(f *models.MediaFormat) string {
+	if f == nil {
+		return ""
+	}
+	if u, err := url.Parse(f.URL); err == nil {
+		if t := u.Query().Get("itag"); t != "" {
+			return t
+		}
+	}
+	itag, _, _ := itagHintFromFormatID(f.ID)
+	return itag
 }
 
 // StartDownload launches or resumes a download across parallel chunk goroutines.
@@ -646,8 +843,13 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 			if probe.IsMediaPage && probe.Media != nil && probe.Media.Extractor == "hls-m3u8" {
 				probedCT = "application/vnd.apple.mpegurl"
 			}
-			dl.TotalSize = probe.FileSize
-			dl.ResumeCapable = probe.ResumeCapable
+			if probe.FileSize > 0 {
+				dl.TotalSize = probe.FileSize
+			}
+			// Never downgrade resume state for a download that already has partial bytes on disk.
+			if dl.Downloaded <= 0 {
+				dl.ResumeCapable = probe.ResumeCapable
+			}
 			_ = e.downloadRepo.Update(dl)
 		}
 	}
@@ -1269,10 +1471,22 @@ func (e *DownloadEngineService) finalizeWithAudioMux(
 	e.updateAndEmitStatus(task, "Downloading audio track...", 0, -1, chunkSnaps)
 
 	if err := e.downloadAudioTrack(ctx, task, audioTempPath, chunkSnaps); err != nil {
+		if isYouTubeAuthExpiredErr(dl.AudioURL, err) {
+			e.updateAndEmitStatus(task, "Refreshing YouTube audio link...", 0, -1, chunkSnaps)
+			if _, ok := e.refreshYouTubeStreamURL(ctx, dl, dl.FinalURL, true); ok {
+				_ = os.Remove(audioTempPath)
+				if retryErr := e.downloadAudioTrack(ctx, task, audioTempPath, chunkSnaps); retryErr == nil {
+					goto mergeAudio
+				} else {
+					err = retryErr
+				}
+			}
+		}
 		_ = os.Remove(audioTempPath)
 		return fmt.Errorf("download audio track: %w", err)
 	}
 
+mergeAudio:
 	e.updateAndEmitStatus(task, "Merging video & audio...", 0, -1, chunkSnaps)
 
 	if err := e.mp4Muxer.Mux(videoTempPath, audioTempPath, muxedTempPath); err != nil {
@@ -1596,6 +1810,7 @@ func (e *DownloadEngineService) DeleteDownload(id string, deleteFromDisk bool) e
 	}
 	if dl != nil {
 		_ = e.assembler.CleanupTemp(dl.SavePath)
+		_ = os.RemoveAll(dl.SavePath + ".hls_parts")
 		_ = os.Remove(dl.SavePath + ".audio.m4a")
 		_ = os.Remove(dl.SavePath + ".muxed.mp4")
 		if deleteFromDisk && dl.SavePath != "" {
@@ -1767,4 +1982,82 @@ func (e *DownloadEngineService) TotalTransferRate() int64 {
 // Shutdown pauses all active downloads and ensures chunk progress is flushed to SQLite.
 func (e *DownloadEngineService) Shutdown() {
 	_ = e.StopAll()
+}
+
+func googleVideoIdentityKey(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.Contains(strings.ToLower(u.Hostname()), "googlevideo.com") {
+		return ""
+	}
+	q := u.Query()
+	id := q.Get("id")
+	if id == "" {
+		return ""
+	}
+	return "gvid:" + id + "|" + q.Get("itag")
+}
+
+// recordYouTubePreview maps short-lived InnerTube preview stream URLs back to their canonical
+// YouTube video ID and selected format so AddDownload can always re-resolve through yt-dlp even
+// when an older browser extension omits sourceUrl or truncates Referer to https://www.youtube.com/.
+func (e *DownloadEngineService) recordYouTubePreview(videoID, sourceURL string, info *models.MediaInfo) {
+	if videoID == "" || info == nil || len(info.Formats) == 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(30 * time.Minute)
+	canonical := sourceURL
+	if canonical == "" {
+		canonical = "https://www.youtube.com/watch?v=" + videoID
+	}
+
+	e.ytPreviewMu.Lock()
+	defer e.ytPreviewMu.Unlock()
+
+	if e.ytPreviewMap == nil {
+		e.ytPreviewMap = make(map[string]ytPreviewRef)
+	}
+	if len(e.ytPreviewMap) > 500 {
+		for k, v := range e.ytPreviewMap {
+			if now.After(v.expiresAt) {
+				delete(e.ytPreviewMap, k)
+			}
+		}
+	}
+
+	for _, f := range info.Formats {
+		if f.URL == "" {
+			continue
+		}
+		ref := ytPreviewRef{
+			sourceURL: canonical,
+			videoID:   videoID,
+			formatID:  f.ID,
+			quality:   f.Quality,
+			expiresAt: exp,
+		}
+		e.ytPreviewMap[f.URL] = ref
+		if idKey := googleVideoIdentityKey(f.URL); idKey != "" {
+			e.ytPreviewMap[idKey] = ref
+		}
+	}
+}
+
+func (e *DownloadEngineService) lookupYouTubePreview(rawURL string) (ytPreviewRef, bool) {
+	if rawURL == "" {
+		return ytPreviewRef{}, false
+	}
+	now := time.Now()
+	e.ytPreviewMu.RLock()
+	defer e.ytPreviewMu.RUnlock()
+
+	if ref, ok := e.ytPreviewMap[rawURL]; ok && now.Before(ref.expiresAt) {
+		return ref, true
+	}
+	if idKey := googleVideoIdentityKey(rawURL); idKey != "" {
+		if ref, ok := e.ytPreviewMap[idKey]; ok && now.Before(ref.expiresAt) {
+			return ref, true
+		}
+	}
+	return ytPreviewRef{}, false
 }

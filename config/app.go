@@ -25,7 +25,7 @@ func DefaultAppConfig() AppConfig {
 
 	return AppConfig{
 		Name:           "NGUN-X",
-		Version:        "1.1.0",
+		Version:        "1.2.0",
 		DataDir:        dataDir,
 		DefaultSaveDir: downloadDir,
 		BridgeHost:     "127.0.0.1",

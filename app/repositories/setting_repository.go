@@ -68,7 +68,7 @@ func (r *SettingRepository) LoadAppSettings() (models.AppSettings, error) {
 		BridgeEnabled:          r.appCfg.BridgeEnabled,
 		BridgePort:             r.appCfg.BridgePort,
 		AutoOpenProgressModal:  true,
-		CategorizeSubfolders:   false,
+		CategorizeSubfolders:   true,
 		MaxRetries:             r.dlCfg.MaxRetries,
 		ShowTrayNotifications:  true,
 	}

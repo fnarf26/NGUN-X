@@ -2,6 +2,9 @@
 ngun-x
 ngun-x.exe
 build/bin/
+build/release/*.exe
+build/release/*.zip
+build/release/*.tar.gz
 frontend/dist/
 frontend/node_modules/
 

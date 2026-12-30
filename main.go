@@ -121,6 +121,7 @@ func runChildOSWindow(mode string) {
 		Height:           height,
 		MinWidth:         minW,
 		MinHeight:        minH,
+		DisableResize:    true,
 		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: assets,
@@ -154,6 +155,8 @@ func childWindowDimensions(mode string) (title string, width, height, minW, minH
 	switch mode {
 	case "add-url":
 		return "Add New Download — NGUN-X", 620, 560, 440, 380
+	case "download-info":
+		return "Download File Info — NGUN-X", 700, 300, 660, 290
 	case "options":
 		return "NGUN-X Options", 670, 560, 480, 400
 	case "scheduler":

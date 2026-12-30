@@ -45,6 +45,9 @@ export namespace models {
 	}
 	export class AddDownloadRequest {
 	    url: string;
+	    sourceUrl?: string;
+	    preferredFormatId?: string;
+	    preferredQuality?: string;
 	    audioUrl?: string;
 	    audioSize?: number;
 	    fileSize?: number;
@@ -72,6 +75,9 @@ export namespace models {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.url = source["url"];
+	        this.sourceUrl = source["sourceUrl"];
+	        this.preferredFormatId = source["preferredFormatId"];
+	        this.preferredQuality = source["preferredQuality"];
 	        this.audioUrl = source["audioUrl"];
 	        this.audioSize = source["audioSize"];
 	        this.fileSize = source["fileSize"];

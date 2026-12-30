@@ -47,7 +47,7 @@ func (c *WindowController) OpenChildWindow(mode, param string) error {
 	}
 
 	key := mode
-	if (mode == "progress" || mode == "complete") && param != "" {
+	if (mode == "progress" || mode == "complete" || mode == "download-info") && param != "" {
 		key = mode + ":" + param
 	}
 
@@ -110,7 +110,9 @@ func buildChildEnv(mode, param, key, bridgeAddr string) []string {
 
 	for _, kv := range parentEnv {
 		lower := strings.ToLower(kv)
-		if strings.HasPrefix(lower, "ngunx_window_") || strings.HasPrefix(lower, "ngunx_bridge_") {
+		if strings.HasPrefix(lower, "ngunx_window_") ||
+			strings.HasPrefix(lower, "ngunx_bridge_") ||
+			strings.HasPrefix(lower, "ngunx_start_hidden=") {
 			continue
 		}
 		if strings.HasPrefix(lower, "devserver=") {

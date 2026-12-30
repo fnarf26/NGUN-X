@@ -1,0 +1,94 @@
+name: Build & Release Linux Binary
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload Linux bundle to (e.g. v1.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Linux desktop & WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev
+
+      - name: Install Wails CLI v2
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.6
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Build NGUN-X Linux binary
+        run: wails build -tags webkit2_41 -s
+
+      - name: Package Linux tar.gz bundle
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [[ -z "$TAG" && "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+          fi
+          VERSION="${TAG#v}"
+          if [[ -z "$VERSION" ]]; then
+            VERSION="$(grep -oP 'Version:\s*"\K[^"]+' config/app.go || echo '1.2.0')"
+          fi
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngun-x-linux-amd64
+          path: build/release/NGUN-X-v*-linux-amd64.tar.gz
+
+      - name: Attach Linux bundle to GitHub Release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAR_FILE="build/release/NGUN-X-v${VERSION}-linux-amd64.tar.gz"
+          for i in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$TAR_FILE" --clobber
+              exit 0
+            fi
+            echo "Waiting for release $TAG to be created ($i/5)..."
+            sleep 8
+          done
+          gh release create "$TAG" "$TAR_FILE" --title "NGUN-X $TAG" --generate-notes

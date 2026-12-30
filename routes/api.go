@@ -13,9 +13,16 @@ import (
 	"ngun-x/app/controllers"
 	"ngun-x/app/models"
 	"ngun-x/app/services"
+	"ngun-x/utils"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
+
+type pendingDownloadEntry struct {
+	Request   models.AddDownloadRequest
+	ExpiresAt time.Time
+}
 
 // BridgeServer exposes a Localhost HTTP + WebSocket API (default 127.0.0.1:45890)
 // serving both browser extensions (Chrome/Firefox) and NGUN-X native OS child windows.
@@ -38,6 +45,9 @@ type BridgeServer struct {
 	running bool
 	address string
 	clients map[*websocket.Conn]struct{}
+
+	pendingMu sync.RWMutex
+	pending   map[string]pendingDownloadEntry
 }
 
 // NewBridgeServer initializes the Localhost Bridge router.
@@ -62,6 +72,7 @@ func NewBridgeServer(
 		events:   events,
 		address:  fmt.Sprintf("%s:%d", host, port),
 		clients:  make(map[*websocket.Conn]struct{}),
+		pending:  make(map[string]pendingDownloadEntry),
 	}
 }
 
@@ -116,6 +127,8 @@ func (b *BridgeServer) Start() error {
 	mux.HandleFunc("/api/v1/health", b.withCORS(b.handleHealth))
 	mux.HandleFunc("/api/v1/probe", b.withCORS(b.handleProbe))
 	mux.HandleFunc("/api/v1/downloads", b.withCORS(b.handleDownloads))
+	mux.HandleFunc("/api/v1/pending-downloads", b.withCORS(b.handlePendingDownloads))
+	mux.HandleFunc("/api/v1/pending-downloads/", b.withCORS(b.handlePendingDownloadByToken))
 	mux.HandleFunc("/api/v1/downloads/delete-multiple", b.withCORS(b.handleDeleteMultiple))
 	mux.HandleFunc("/api/v1/downloads/delete-completed", b.withCORS(b.handleDeleteCompleted))
 	mux.HandleFunc("/api/v1/downloads/", b.withCORS(b.handleDownloadByID))
@@ -185,7 +198,7 @@ func (b *BridgeServer) Stop() error {
 }
 
 func isAllowedBridgeOrigin(origin string) bool {
-	if origin == "" {
+	if origin == "" || origin == "null" {
 		return true
 	}
 	lower := strings.ToLower(origin)
@@ -201,7 +214,7 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if isAllowedBridgeOrigin(origin) {
-			if origin != "" {
+			if origin != "" && origin != "null" {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 			} else {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -209,6 +222,8 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Max-Age", "600")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -289,6 +304,93 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusCreated, dl)
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (b *BridgeServer) handlePendingDownloads(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req models.AddDownloadRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+		return
+	}
+	req.URL = strings.TrimSpace(req.URL)
+	req.SourceURL = strings.TrimSpace(req.SourceURL)
+	if req.URL == "" && req.SourceURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url is required"})
+		return
+	}
+	if req.FileName == "" {
+		req.FileName = utils.ExtractFileName(req.URL, "")
+	}
+	if req.FileName != "" {
+		req.FileName = utils.SanitizeFileName(req.FileName)
+	}
+	if strings.TrimSpace(req.Category) == "" && b.category != nil {
+		if cats, err := b.category.ListCategories(); err == nil {
+			req.Category = utils.DetectCategory(req.FileName, cats)
+		}
+	}
+
+	token := uuid.NewString()
+	now := time.Now()
+	b.pendingMu.Lock()
+	if b.pending == nil {
+		b.pending = make(map[string]pendingDownloadEntry)
+	}
+	for k, v := range b.pending {
+		if now.After(v.ExpiresAt) {
+			delete(b.pending, k)
+		}
+	}
+	b.pending[token] = pendingDownloadEntry{
+		Request:   req,
+		ExpiresAt: now.Add(30 * time.Minute),
+	}
+	b.pendingMu.Unlock()
+
+	if b.window != nil {
+		if err := b.window.OpenChildWindow("download-info", token); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":   token,
+		"request": req,
+	})
+}
+
+func (b *BridgeServer) handlePendingDownloadByToken(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/pending-downloads/"))
+	if token == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing token"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		b.pendingMu.RLock()
+		entry, ok := b.pending[token]
+		b.pendingMu.RUnlock()
+		if !ok || time.Now().After(entry.ExpiresAt) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "pending download not found or expired"})
+			return
+		}
+		writeJSON(w, http.StatusOK, entry.Request)
+
+	case http.MethodDelete:
+		b.pendingMu.Lock()
+		delete(b.pending, token)
+		b.pendingMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})

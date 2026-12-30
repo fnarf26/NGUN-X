@@ -235,6 +235,22 @@ const api = {
       }
       return null;
     },
+    async getPending(token: string): Promise<AddDownloadRequest | null> {
+      if (activeChildCfg.isChild || token) {
+        return bridgeFetch<AddDownloadRequest>(`/api/v1/pending-downloads/${encodeURIComponent(token)}`);
+      }
+      return null;
+    },
+    async deletePending(token: string): Promise<void> {
+      if (!token) return;
+      try {
+        await bridgeFetch(`/api/v1/pending-downloads/${encodeURIComponent(token)}`, {
+          method: 'DELETE',
+        });
+      } catch {
+        // ignore cleanup failures
+      }
+    },
     async getSnapshot(id: string): Promise<ProgressSnapshot | null> {
       if (window.go?.controllers?.DownloadController) {
         return window.go.controllers.DownloadController.GetProgressSnapshot(id);

@@ -1,4 +1,61 @@
-const ext = typeof browser !== 'undefined' ? browser : chrome;
+const IS_FIREFOX = typeof browser !== 'undefined';
+const ext = IS_FIREFOX ? browser : chrome;
+
+function sendMsgSafe(message) {
+  return new Promise((resolve) => {
+    try {
+      if (IS_FIREFOX) {
+        ext.runtime
+          .sendMessage(message)
+          .then((resp) => resolve(resp || null))
+          .catch(() => resolve(null));
+      } else {
+        ext.runtime.sendMessage(message, (resp) => {
+          if (ext.runtime.lastError) resolve(null);
+          else resolve(resp || null);
+        });
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function storageGetSafe(defaults) {
+  return new Promise((resolve) => {
+    try {
+      if (IS_FIREFOX) {
+        ext.storage.local
+          .get(defaults)
+          .then((res) => resolve(res || defaults))
+          .catch(() => resolve(defaults));
+      } else {
+        ext.storage.local.get(defaults, (res) => resolve(res || defaults));
+      }
+    } catch {
+      resolve(defaults);
+    }
+  });
+}
+
+function queryActiveTabSafe() {
+  return new Promise((resolve) => {
+    try {
+      if (IS_FIREFOX) {
+        ext.tabs
+          .query({ active: true, currentWindow: true })
+          .then((tabs) => resolve(tabs?.[0] || null))
+          .catch(() => resolve(null));
+      } else {
+        ext.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          resolve(tabs?.[0] || null);
+        });
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return 'Stream';
@@ -38,33 +95,33 @@ function renderMedia(items, tabUrl) {
     btn.className = 'dl-btn';
     btn.textContent = 'Download';
     btn.addEventListener('click', () => {
-      ext.runtime.sendMessage(
-        {
-          type: 'NGUNX_SEND_DOWNLOAD',
-          payload: {
-            url: item.url,
-            audioUrl: item.audioUrl || '',
-            audioSize: item.audioSize || 0,
-            isHls: Boolean(item.isHls),
-            hlsManifest: item.manifestText || '',
-            fileSize: item.fileSize || item.size || 0,
-            fileName: item.fileName || item.suggestedName || '',
-            category: item.kind === 'audio' || item.hasVideo === false ? 'Music' : 'Video',
-            userAgent: item.userAgent || navigator.userAgent,
-            referer: item.referer || tabUrl || '',
-            cookieUrl: tabUrl || item.url,
-            startImmediately: true,
-            openWindow: true,
-          },
+      sendMsgSafe({
+        type: 'NGUNX_SEND_DOWNLOAD',
+        payload: {
+          url: item.url,
+          sourceUrl: item.sourceUrl || (item.id && tabUrl ? tabUrl : ''),
+          preferredFormatId: item.id || '',
+          preferredQuality: item.quality || '',
+          audioUrl: item.audioUrl || '',
+          audioSize: item.audioSize || 0,
+          isHls: Boolean(item.isHls),
+          hlsManifest: item.manifestText || '',
+          fileSize: item.fileSize || item.size || 0,
+          fileName: item.suggestedName || item.fileName || '',
+          category: item.kind === 'audio' || item.hasVideo === false ? 'Music' : 'Video',
+          userAgent: item.userAgent || navigator.userAgent,
+          referer: item.referer || tabUrl || '',
+          cookieUrl: tabUrl || item.url,
+          startImmediately: true,
+          openWindow: true,
         },
-        (resp) => {
-          if (resp?.ok) {
-            showStatus(`Sent to NGUN-X: ${item.fileName || item.suggestedName || 'Download started'}`);
-          } else {
-            showStatus(resp?.error || 'Could not connect to NGUN-X Desktop', true);
-          }
+      }).then((resp) => {
+        if (resp?.ok) {
+          showStatus(`Sent to NGUN-X: ${item.suggestedName || item.fileName || 'Download started'}`);
+        } else {
+          showStatus(resp?.error || 'Could not connect to NGUN-X Desktop', true);
         }
-      );
+      });
     });
 
     row.appendChild(info);
@@ -74,23 +131,42 @@ function renderMedia(items, tabUrl) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  const chkCapture = document.getElementById('chkCaptureDownloads');
+  const chkAsk = document.getElementById('chkAskBeforeDownload');
   const chk = document.getElementById('chkFloatingBar');
-  ext.storage.local.get({ showFloatingBar: true }, (res) => {
-    chk.checked = res?.showFloatingBar !== false;
+  storageGetSafe({
+    captureBrowserDownloads: true,
+    askBeforeDownload: true,
+    showFloatingBar: true,
+  }).then((res) => {
+    if (chkCapture) chkCapture.checked = res?.captureBrowserDownloads !== false;
+    if (chkAsk) chkAsk.checked = res?.askBeforeDownload !== false;
+    if (chk) chk.checked = res?.showFloatingBar !== false;
   });
-  chk.addEventListener('change', () => {
-    ext.storage.local.set({ showFloatingBar: chk.checked });
-  });
+  if (chkCapture) {
+    chkCapture.addEventListener('change', () => {
+      ext.storage.local.set({ captureBrowserDownloads: chkCapture.checked });
+    });
+  }
+  if (chkAsk) {
+    chkAsk.addEventListener('change', () => {
+      ext.storage.local.set({ askBeforeDownload: chkAsk.checked });
+    });
+  }
+  if (chk) {
+    chk.addEventListener('change', () => {
+      ext.storage.local.set({ showFloatingBar: chk.checked });
+    });
+  }
 
-  ext.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const activeTab = tabs?.[0];
+  queryActiveTabSafe().then((activeTab) => {
     const tabId = activeTab?.id ?? -1;
     const tabUrl = activeTab?.url || '';
 
     const inspectTab = (silent = false) => {
       if (!tabUrl || !/^https?:\/\//i.test(tabUrl)) return;
       if (!silent) showStatus('Detecting video & audio resolutions...');
-      ext.runtime.sendMessage({ type: 'NGUNX_PROBE_PAGE', url: tabUrl, referer: tabUrl }, (resp) => {
+      sendMsgSafe({ type: 'NGUNX_PROBE_PAGE', url: tabUrl, referer: tabUrl }).then((resp) => {
         if (resp?.ok && resp.result?.isMediaPage && resp.result?.media?.formats?.length) {
           const badge = document.getElementById('bridgeBadge');
           const text = document.getElementById('bridgeText');
@@ -102,7 +178,8 @@ document.addEventListener('DOMContentLoaded', () => {
           renderMedia(
             resp.result.media.formats.map((f) => ({
               ...f,
-              fileName: f.label,
+              sourceUrl: resp.result.media.sourceUrl || resp.result.url || tabUrl,
+              fileName: f.suggestedName || f.label,
             })),
             tabUrl
           );
@@ -112,7 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     };
 
-    ext.runtime.sendMessage({ type: 'NGUNX_GET_TAB_MEDIA', tabId }, (resp) => {
+    sendMsgSafe({ type: 'NGUNX_GET_TAB_MEDIA', tabId }).then((resp) => {
       const badge = document.getElementById('bridgeBadge');
       const text = document.getElementById('bridgeText');
       if (resp?.bridgeOnline) {
@@ -137,20 +214,17 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('btnSendUrl').addEventListener('click', () => {
       const raw = document.getElementById('quickUrl').value.trim();
       if (!raw) return;
-      ext.runtime.sendMessage(
-        {
-          type: 'NGUNX_SEND_DOWNLOAD',
-          payload: { url: raw, referer: tabUrl, cookieUrl: raw, startImmediately: true },
-        },
-        (resp) => {
-          if (resp?.ok) {
-            document.getElementById('quickUrl').value = '';
-            showStatus('Download sent to NGUN-X!');
-          } else {
-            showStatus(resp?.error || 'Failed to send to NGUN-X Desktop', true);
-          }
+      sendMsgSafe({
+        type: 'NGUNX_SEND_DOWNLOAD',
+        payload: { url: raw, referer: tabUrl, cookieUrl: raw, startImmediately: true },
+      }).then((resp) => {
+        if (resp?.ok) {
+          document.getElementById('quickUrl').value = '';
+          showStatus('Download sent to NGUN-X!');
+        } else {
+          showStatus(resp?.error || 'Failed to send to NGUN-X Desktop', true);
         }
-      );
+      });
     });
   });
 });

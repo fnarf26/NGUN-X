@@ -155,6 +155,8 @@ func childWindowDimensions(mode string) (title string, width, height, minW, minH
 	switch mode {
 	case "add-url":
 		return "Add New Download — NGUN-X", 620, 560, 440, 380
+	case "download-info":
+		return "Download File Info — NGUN-X", 550, 326, 520, 310
 	case "options":
 		return "NGUN-X Options", 670, 560, 480, 400
 	case "scheduler":

@@ -47,7 +47,7 @@ func (c *WindowController) OpenChildWindow(mode, param string) error {
 	}
 
 	key := mode
-	if (mode == "progress" || mode == "complete") && param != "" {
+	if (mode == "progress" || mode == "complete" || mode == "download-info") && param != "" {
 		key = mode + ":" + param
 	}
 

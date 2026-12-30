@@ -108,4 +108,56 @@ func TestLocalhostBridgeAPI(t *testing.T) {
 	if gotUA != "Mozilla/5.0 ExtensionTest" {
 		t.Errorf("expected User-Agent forwarded to server, got %q", gotUA)
 	}
+
+	// Test IDM-style Download File Info pending staging lifecycle (POST -> GET -> DELETE)
+	pendingBody, _ := json.Marshal(models.AddDownloadRequest{
+		URL:      "https://drive.usercontent.google.com/download?id=abc123",
+		FileName: "OPLOVERZ PLUS - BLC 177 [1080p].mkv",
+		FileSize: 569376768,
+		Cookies:  "SID=gdrive-cookie",
+	})
+	pendResp, err := http.Post("http://"+bridge.Address()+"/api/v1/pending-downloads", "application/json", bytes.NewReader(pendingBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/pending-downloads: %v", err)
+	}
+	defer pendResp.Body.Close()
+	if pendResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST pending-downloads status = %d, want 201", pendResp.StatusCode)
+	}
+	var staged struct {
+		Token   string                    `json:"token"`
+		Request models.AddDownloadRequest `json:"request"`
+	}
+	if err := json.NewDecoder(pendResp.Body).Decode(&staged); err != nil {
+		t.Fatalf("decode pending response: %v", err)
+	}
+	if staged.Token == "" {
+		t.Fatalf("expected non-empty pending token")
+	}
+
+	getPend, err := http.Get("http://" + bridge.Address() + "/api/v1/pending-downloads/" + staged.Token)
+	if err != nil {
+		t.Fatalf("GET /api/v1/pending-downloads/{token}: %v", err)
+	}
+	defer getPend.Body.Close()
+	if getPend.StatusCode != http.StatusOK {
+		t.Fatalf("GET pending status = %d, want 200", getPend.StatusCode)
+	}
+	var loaded models.AddDownloadRequest
+	if err := json.NewDecoder(getPend.Body).Decode(&loaded); err != nil {
+		t.Fatalf("decode loaded pending: %v", err)
+	}
+	if loaded.FileName != "OPLOVERZ PLUS - BLC 177 [1080p].mkv" || loaded.FileSize != 569376768 || loaded.Cookies != "SID=gdrive-cookie" {
+		t.Errorf("unexpected staged pending payload: %+v", loaded)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, "http://"+bridge.Address()+"/api/v1/pending-downloads/"+staged.Token, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE pending: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE pending status = %d, want 200", delResp.StatusCode)
+	}
 }

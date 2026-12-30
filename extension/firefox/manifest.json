@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "NGUN-X Download Manager Integration",
-  "version": "1.1.0",
-  "description": "Detects video & music streams on web pages with a minimalist NGUN-X floating download bar and sends downloads with cookies to NGUN-X Desktop.",
+  "version": "1.2.0",
+  "description": "Automatically intercepts browser downloads (Google Drive, direct files) and detects video & music streams for NGUN-X Desktop.",
   "browser_specific_settings": {
     "gecko": {
       "id": "ngunx-bridge@ngunx.local",
@@ -16,6 +16,7 @@
     "128": "icons/icon128.png"
   },
   "permissions": [
+    "downloads",
     "webRequest",
     "cookies",
     "tabs",

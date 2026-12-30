@@ -12,6 +12,7 @@ import type {
   Queue,
 } from '../types';
 import { AddUrlModal } from '../components/AddUrlModal';
+import { DownloadInfoModal } from '../components/DownloadInfoModal';
 import { OptionsModal } from '../components/OptionsModal';
 import { SchedulerModal } from '../components/SchedulerModal';
 import { ProgressModal } from '../components/ProgressModal';
@@ -37,9 +38,10 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
     globalSpeedLimit: 0,
   });
 
-  // Progress / Delete specific state
+  // Progress / Delete / Pending specific state
   const [download, setDownload] = useState<Download | null>(null);
   const [snapshot, setSnapshot] = useState<ProgressSnapshot | null>(null);
+  const [pendingReq, setPendingReq] = useState<AddDownloadRequest | null>(null);
   const [deleteIds, setDeleteIds] = useState<string[]>([]);
   const [singleDeleteName, setSingleDeleteName] = useState<string | undefined>(undefined);
 
@@ -63,6 +65,25 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             setSettings(s);
             setCategories(cats);
             setQueues(qs);
+            break;
+          }
+          case 'download-info': {
+            const [s, cats, pending] = await Promise.all([
+              api.settings.get(),
+              api.categories.list(),
+              api.downloads.getPending(config.param).catch(() => null),
+            ]);
+            if (!mounted) return;
+            if (!pending) {
+              closeSelf();
+              return;
+            }
+            setSettings(s);
+            setCategories(cats);
+            setPendingReq(pending);
+            if (pending.fileName) {
+              api.child.setTitle(`Download File Info — ${pending.fileName}`);
+            }
             break;
           }
           case 'options': {
@@ -218,6 +239,45 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             if (req.startImmediately && settings.autoOpenProgressModal) {
               await api.window.openChild('progress', created.id);
             }
+          }}
+        />
+      );
+
+    case 'download-info':
+      if (!settings || !pendingReq) return null;
+      return (
+        <DownloadInfoModal
+          initialRequest={pendingReq}
+          settings={settings}
+          categories={categories}
+          onClose={() => {
+            api.downloads.deletePending(config.param);
+            closeSelf();
+          }}
+          onStartDownload={async (req: AddDownloadRequest, rememberPath: boolean) => {
+            if (rememberPath && req.category && req.saveDir) {
+              const cat = categories.find((c) => c.name === req.category);
+              if (cat) {
+                await api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
+              }
+            }
+            await api.downloads.add({ ...req, startImmediately: true, openWindow: true });
+            await api.downloads.deletePending(config.param);
+          }}
+          onDownloadLater={async (req: AddDownloadRequest, rememberPath: boolean) => {
+            if (rememberPath && req.category && req.saveDir) {
+              const cat = categories.find((c) => c.name === req.category);
+              if (cat) {
+                await api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
+              }
+            }
+            await api.downloads.add({
+              ...req,
+              queueName: req.queueName || 'Main Download Queue',
+              startImmediately: false,
+              openWindow: false,
+            });
+            await api.downloads.deletePending(config.param);
           }}
         />
       );

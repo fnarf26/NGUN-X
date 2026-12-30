@@ -5,6 +5,58 @@ const BRIDGE_BASE = 'http://127.0.0.1:45890';
 const NATIVE_HOST_NAME = 'com.ngunx.bridge';
 let wakeDesktopPromise = null;
 
+let userPrefs = {
+  captureBrowserDownloads: true,
+  askBeforeDownload: true,
+};
+let prefsLoaded = false;
+
+function loadUserPrefs() {
+  return new Promise((resolve) => {
+    try {
+      const defaults = { captureBrowserDownloads: true, askBeforeDownload: true };
+      if (IS_FIREFOX) {
+        ext.storage.local
+          .get(defaults)
+          .then((res) => {
+            userPrefs = {
+              captureBrowserDownloads: res?.captureBrowserDownloads !== false,
+              askBeforeDownload: res?.askBeforeDownload !== false,
+            };
+            prefsLoaded = true;
+            resolve(userPrefs);
+          })
+          .catch(() => resolve(userPrefs));
+      } else {
+        ext.storage.local.get(defaults, (res) => {
+          userPrefs = {
+            captureBrowserDownloads: res?.captureBrowserDownloads !== false,
+            askBeforeDownload: res?.askBeforeDownload !== false,
+          };
+          prefsLoaded = true;
+          resolve(userPrefs);
+        });
+      }
+    } catch {
+      resolve(userPrefs);
+    }
+  });
+}
+
+loadUserPrefs();
+try {
+  ext.storage.onChanged.addListener((changes) => {
+    if (changes.captureBrowserDownloads) {
+      userPrefs.captureBrowserDownloads = changes.captureBrowserDownloads.newValue !== false;
+    }
+    if (changes.askBeforeDownload) {
+      userPrefs.askBeforeDownload = changes.askBeforeDownload.newValue !== false;
+    }
+  });
+} catch {
+  // ignore
+}
+
 function getTabSafe(tabId) {
   return new Promise((resolve) => {
     try {
@@ -735,12 +787,71 @@ async function probeMediaWithDesktop(targetUrl, pageUrl) {
   return data;
 }
 
+async function mergeCookiesForUrls(urls) {
+  const seen = new Map();
+  for (const u of urls) {
+    if (!u || !/^https?:\/\//i.test(u)) continue;
+    const str = await getCookiesString(u);
+    if (!str) continue;
+    for (const part of str.split(';')) {
+      const trimmed = part.trim();
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const name = trimmed.slice(0, eq).trim();
+      if (!seen.has(name)) {
+        seen.set(name, trimmed);
+      }
+    }
+  }
+  return Array.from(seen.values()).join('; ');
+}
+
+function extractBasename(pathStr) {
+  if (!pathStr) return '';
+  const norm = pathStr.replace(/\\/g, '/');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+function downloadsCallSafe(method, arg) {
+  return new Promise((resolve) => {
+    if (!ext.downloads || typeof ext.downloads[method] !== 'function') {
+      resolve(null);
+      return;
+    }
+    try {
+      if (IS_FIREFOX) {
+        ext.downloads[method](arg).then(resolve).catch(() => resolve(null));
+      } else {
+        ext.downloads[method](arg, (res) => {
+          if (ext.runtime.lastError) resolve(null);
+          else resolve(res ?? true);
+        });
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 async function sendDownloadToDesktop(payload, tabId = -1) {
-  // Always try cookies for the actual media CDN host first, falling back to page host
-  const mediaCookies = await getCookiesString(payload.url);
-  const cookieTarget = payload.cookieUrl || payload.referer || payload.url;
-  const pageCookies = cookieTarget !== payload.url ? await getCookiesString(cookieTarget) : '';
-  const cookies = mediaCookies || pageCookies || payload.cookies || '';
+  if (!prefsLoaded) {
+    await loadUserPrefs();
+  }
+
+  // Always try cookies for the actual media/download CDN host first, falling back to page host
+  const cookieUrls = [payload.url];
+  if (payload.cookieUrl && payload.cookieUrl !== payload.url) cookieUrls.push(payload.cookieUrl);
+  if (payload.referer && !cookieUrls.includes(payload.referer)) cookieUrls.push(payload.referer);
+  try {
+    const h = new URL(payload.url).hostname.toLowerCase();
+    if (h.endsWith('googleusercontent.com') || h.endsWith('drive.google.com') || h.includes('drive.usercontent.google.com')) {
+      cookieUrls.push('https://drive.google.com/', 'https://drive.usercontent.google.com/');
+    }
+  } catch {
+    // ignore
+  }
+  const cookies = (await mergeCookiesForUrls(cookieUrls)) || payload.cookies || '';
 
   // Attach real browser request headers (Authorization / Origin / Referer) captured for this URL/host.
   // Skip merging captured player headers for ignored hosts like googlevideo.com so YouTube downloads
@@ -811,7 +922,12 @@ async function sendDownloadToDesktop(payload, tabId = -1) {
     hlsManifest: payload.hlsManifest || '',
   };
 
-  const resp = await fetchBridge('/api/v1/downloads', {
+  // By default (IDM style), open the compact "Download File Info" confirmation dialog
+  // so the user can review/choose destination folder & category before starting.
+  const shouldAsk = payload.askBeforeDownload !== undefined ? Boolean(payload.askBeforeDownload) : userPrefs.askBeforeDownload;
+  const endpoint = shouldAsk ? '/api/v1/pending-downloads' : '/api/v1/downloads';
+
+  const resp = await fetchBridge(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -821,6 +937,94 @@ async function sendDownloadToDesktop(payload, tabId = -1) {
     throw new Error(data?.error || `HTTP ${resp.status}`);
   }
   return data;
+}
+
+// Automatically intercept native browser downloads (e.g. Google Drive, GitHub releases, ZIP/MKV/EXE)
+const handledBrowserDownloads = new Set();
+
+function isInterceptableDownloadUrl(rawUrl) {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    if (h === '127.0.0.1' || h === 'localhost') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function interceptBrowserDownloadItem(item, suggestedFilename = '') {
+  if (!item || typeof item.id === 'undefined') return;
+  if (handledBrowserDownloads.has(item.id)) return;
+
+  if (!prefsLoaded) {
+    await loadUserPrefs();
+  }
+  if (!userPrefs.captureBrowserDownloads) return;
+
+  const dlUrl = item.finalUrl || item.url || '';
+  if (!isInterceptableDownloadUrl(dlUrl)) return;
+  if (item.state && item.state !== 'in_progress') return;
+
+  handledBrowserDownloads.add(item.id);
+  setTimeout(() => handledBrowserDownloads.delete(item.id), 60000);
+
+  // Pause browser download immediately while handing off to NGUN-X
+  await downloadsCallSafe('pause', item.id);
+
+  const fileName = extractBasename(suggestedFilename || item.filename || '');
+  const totalBytes = item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : 0;
+  let hostDesc = '';
+  try {
+    hostDesc = `Captured from ${new URL(item.referrer || dlUrl).hostname}`;
+  } catch {
+    // ignore
+  }
+
+  try {
+    await sendDownloadToDesktop({
+      url: dlUrl,
+      fileName,
+      fileSize: totalBytes,
+      referer: item.referrer || '',
+      cookieUrl: item.referrer || dlUrl,
+      userAgent: navigator.userAgent,
+      description: hostDesc,
+      startImmediately: true,
+      openWindow: true,
+    });
+    // Handoff succeeded -> cancel and clear browser download entry cleanly
+    await downloadsCallSafe('cancel', item.id);
+    await downloadsCallSafe('erase', { id: item.id });
+  } catch {
+    // If NGUN-X Desktop is unreachable/uninstalled, resume native browser download so user never loses it
+    await downloadsCallSafe('resume', item.id);
+  }
+}
+
+if (ext.downloads) {
+  // Chrome provides onDeterminingFilename with the final resolved filename before saving to disk
+  if (!IS_FIREFOX && ext.downloads.onDeterminingFilename) {
+    ext.downloads.onDeterminingFilename.addListener((item) => {
+      interceptBrowserDownloadItem(item, item.filename || '');
+    });
+  }
+
+  ext.downloads.onCreated.addListener((item) => {
+    if (!item || !isInterceptableDownloadUrl(item.finalUrl || item.url || '')) return;
+    if (!IS_FIREFOX && ext.downloads.onDeterminingFilename) {
+      // Give Chrome onDeterminingFilename 250ms to capture the resolved Content-Disposition filename;
+      // fall back to onCreated if onDeterminingFilename does not fire.
+      setTimeout(() => {
+        if (!handledBrowserDownloads.has(item.id)) {
+          interceptBrowserDownloadItem(item, item.filename || '');
+        }
+      }, 250);
+    } else {
+      interceptBrowserDownloadItem(item, item.filename || '');
+    }
+  });
 }
 
 async function openDesktopWindow(mode, param = '') {

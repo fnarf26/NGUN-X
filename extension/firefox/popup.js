@@ -131,13 +131,33 @@ function renderMedia(items, tabUrl) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  const chkCapture = document.getElementById('chkCaptureDownloads');
+  const chkAsk = document.getElementById('chkAskBeforeDownload');
   const chk = document.getElementById('chkFloatingBar');
-  storageGetSafe({ showFloatingBar: true }).then((res) => {
-    chk.checked = res?.showFloatingBar !== false;
+  storageGetSafe({
+    captureBrowserDownloads: true,
+    askBeforeDownload: true,
+    showFloatingBar: true,
+  }).then((res) => {
+    if (chkCapture) chkCapture.checked = res?.captureBrowserDownloads !== false;
+    if (chkAsk) chkAsk.checked = res?.askBeforeDownload !== false;
+    if (chk) chk.checked = res?.showFloatingBar !== false;
   });
-  chk.addEventListener('change', () => {
-    ext.storage.local.set({ showFloatingBar: chk.checked });
-  });
+  if (chkCapture) {
+    chkCapture.addEventListener('change', () => {
+      ext.storage.local.set({ captureBrowserDownloads: chkCapture.checked });
+    });
+  }
+  if (chkAsk) {
+    chkAsk.addEventListener('change', () => {
+      ext.storage.local.set({ askBeforeDownload: chkAsk.checked });
+    });
+  }
+  if (chk) {
+    chk.addEventListener('change', () => {
+      ext.storage.local.set({ showFloatingBar: chk.checked });
+    });
+  }
 
   queryActiveTabSafe().then((activeTab) => {
     const tabId = activeTab?.id ?? -1;

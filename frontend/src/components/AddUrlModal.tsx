@@ -81,6 +81,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   const [url, setUrl] = useState(initialUrl);
   const [fileName, setFileName] = useState('');
   const [saveDir, setSaveDir] = useState(settings.defaultSaveDir);
+  const [customDirTouched, setCustomDirTouched] = useState(false);
   const [category, setCategory] = useState('');
   const [queueName, setQueueName] = useState(queues[0]?.name || 'Main Download Queue');
   const [connections, setConnections] = useState(settings.defaultConnections || 8);
@@ -96,6 +97,22 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   const [probeError, setProbeError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const lastAutoProbedRef = useRef<string>('');
+
+  const resolveCategorySaveDir = (catName: string): string => {
+    const found = categories.find((c) => c.name === catName);
+    if (found?.saveDir?.trim()) return found.saveDir.trim();
+    if (settings.categorizeSubfolders && catName) {
+      const sep = settings.defaultSaveDir.includes('\\') ? '\\' : '/';
+      const base = settings.defaultSaveDir.replace(/[\\/]+$/, '');
+      return `${base}${sep}${catName}`;
+    }
+    return settings.defaultSaveDir;
+  };
+
+  useEffect(() => {
+    if (customDirTouched || !category) return;
+    setSaveDir(resolveCategorySaveDir(category));
+  }, [category, customDirTouched]);
 
   const applySelectedFormat = (fmt: MediaFormat) => {
     setSelectedFormatId(fmt.id);
@@ -148,7 +165,10 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   const handleBrowse = async () => {
     try {
       const dir = await api.downloads.selectSaveDirectory(saveDir);
-      if (dir) setSaveDir(dir);
+      if (dir) {
+        setSaveDir(dir);
+        setCustomDirTouched(true);
+      }
     } catch {
       // ignore cancel
     }
@@ -434,7 +454,10 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               <input
                 type="text"
                 value={saveDir}
-                onChange={(e) => setSaveDir(e.target.value)}
+                onChange={(e) => {
+                  setSaveDir(e.target.value);
+                  setCustomDirTouched(true);
+                }}
                 className="flex-1 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
               />
               <button

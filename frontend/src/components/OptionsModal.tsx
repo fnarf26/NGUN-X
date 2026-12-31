@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   SlidersHorizontal,
   FolderCog,
+  FolderInput,
   Gauge,
   Radio,
   FolderOpen,
@@ -12,13 +13,15 @@ import {
   FileText,
   Music,
   Cpu,
+  Folder,
+  RotateCcw,
   Info,
   AlertTriangle,
 } from 'lucide-react';
 import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
 import api from '../services/bridge';
 
-type OptionsTab = 'general' | 'categories' | 'speed' | 'bridge';
+type OptionsTab = 'general' | 'categories' | 'saveto' | 'speed' | 'bridge';
 
 interface OptionsModalProps {
   settings: AppSettings;
@@ -105,6 +108,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
           {[
             { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} />, accent: 'border-[#2BA1B9]', iconCls: 'text-[#2BA1B9]' },
             { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} />, accent: 'border-[#8C6839]', iconCls: 'text-[#8C6839]' },
+            { id: 'saveto' as OptionsTab, label: 'Save To', icon: <FolderInput size={13} />, accent: 'border-violet-600', iconCls: 'text-violet-600' },
             { id: 'speed' as OptionsTab, label: 'Speed Limiter', icon: <Gauge size={13} />, accent: 'border-amber-600', iconCls: 'text-amber-600' },
             { id: 'bridge' as OptionsTab, label: 'Localhost Bridge', icon: <Radio size={13} />, accent: 'border-emerald-600', iconCls: 'text-emerald-600' },
           ].map((t) => (
@@ -200,29 +204,29 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               </div>
 
               <div className="space-y-2 pt-1">
-                <label className="flex cursor-pointer items-center gap-2.5">
+                <div className="flex items-center gap-2.5">
                   <input
                     type="checkbox"
                     checked={form.autoOpenProgressModal}
                     onChange={(e) => setForm({ ...form, autoOpenProgressModal: e.target.checked })}
-                    className="h-4 w-4 accent-[#2BA1B9]"
+                    className="h-4 w-4 shrink-0 cursor-pointer accent-[#2BA1B9]"
                   />
                   <span className="font-medium text-[#094154]">
                     Automatically open Download Progress window when starting a new download
                   </span>
-                </label>
+                </div>
 
-                <label className="flex cursor-pointer items-center gap-2.5">
+                <div className="flex items-center gap-2.5">
                   <input
                     type="checkbox"
                     checked={form.categorizeSubfolders}
                     onChange={(e) => setForm({ ...form, categorizeSubfolders: e.target.checked })}
-                    className="h-4 w-4 accent-[#2BA1B9]"
+                    className="h-4 w-4 shrink-0 cursor-pointer accent-[#2BA1B9]"
                   />
                   <span className="font-medium text-[#094154]">
                     Organize downloaded files into category subfolders (Compressed, Video, Music, etc.)
                   </span>
-                </label>
+                </div>
               </div>
 
               {/* Built-in Video Engine Status Card */}
@@ -247,10 +251,8 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                         : 'Auto-setup on first video'}
                     </span>
                   </div>
-                  <p className="mt-1 truncate text-[11px] text-[#094154]/65" title={mediaTools?.ytDlpPath}>
-                    {mediaTools?.ytDlpReady
-                      ? `Engine: ${mediaTools.ytDlpPath} • Muxer: ${mediaTools.ffmpegReady ? 'FFmpeg' : 'Built-in Go fMP4'}`
-                      : 'NGUN-X auto-provisions the video extractor into your user folder—no manual install needed.'}
+                  <p className="mt-1 text-[11px] text-[#094154]/65">
+                    Click <span className="font-semibold text-violet-700">{mediaTools?.ytDlpReady ? 'Update' : 'Install Now'}</span> to refresh video detection for YouTube &amp; 1000+ sites if extraction fails.
                   </p>
                 </div>
                 <button
@@ -335,6 +337,127 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     </div>
                   );
                 })}
+            </div>
+          )}
+
+          {tab === 'saveto' && (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-violet-200/75 bg-violet-50/45 px-3.5 py-2.5 text-[11.5px] text-[#094154]/80">
+                Set a custom default folder for each download category. Leave empty to use the automatic folder inside{' '}
+                <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10.5px] text-[#094154]">
+                  {form.defaultSaveDir}
+                </code>.
+              </div>
+
+              {catList.map((cat) => {
+                const sep = form.defaultSaveDir.includes('\\') ? '\\' : '/';
+                const baseTrimmed = form.defaultSaveDir.replace(/[\\/]+$/, '');
+                const autoDir = form.categorizeSubfolders
+                  ? `${baseTrimmed}${sep}${cat.name}`
+                  : baseTrimmed;
+
+                const metaMap: Record<string, { icon: React.ReactNode; badge: string; border: string }> = {
+                  Compressed: {
+                    icon: <FileArchive size={13} className="text-[#8C6839]" />,
+                    badge: 'bg-[#C5B095]/25 text-[#7A572C]',
+                    border: 'border-[#C5B095]/60',
+                  },
+                  Documents: {
+                    icon: <FileText size={13} className="text-sky-600" />,
+                    badge: 'bg-sky-50 text-sky-700',
+                    border: 'border-sky-200/80',
+                  },
+                  Music: {
+                    icon: <Music size={13} className="text-[#2BA1B9]" />,
+                    badge: 'bg-[#2BA1B9]/15 text-[#094154]',
+                    border: 'border-[#2BA1B9]/35',
+                  },
+                  Programs: {
+                    icon: <Cpu size={13} className="text-[#094154]" />,
+                    badge: 'bg-[#C1CCDF]/45 text-[#094154]',
+                    border: 'border-[#C1CCDF]',
+                  },
+                  Video: {
+                    icon: <Film size={13} className="text-violet-600" />,
+                    badge: 'bg-violet-50 text-violet-700',
+                    border: 'border-violet-200/80',
+                  },
+                };
+                const st = metaMap[cat.name] ?? {
+                  icon: <Folder size={13} className="text-[#4D909D]" />,
+                  badge: 'bg-[#F8FAFC] text-[#4D909D]',
+                  border: 'border-[#C1CCDF]/80',
+                };
+
+                const handleBrowseCategory = async () => {
+                  const dir = await api.downloads.selectSaveDirectory(cat.saveDir || autoDir);
+                  if (dir) {
+                    setCatList((prev) =>
+                      prev.map((x) => (x.name === cat.name ? { ...x, saveDir: dir } : x))
+                    );
+                  }
+                };
+
+                return (
+                  <div
+                    key={cat.name}
+                    className={`rounded-xl border ${st.border} bg-[#F8FAFC]/80 p-3 space-y-2`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 font-bold text-[#094154]">
+                        <span className={`flex h-6 w-6 items-center justify-center rounded-lg ${st.badge}`}>
+                          {st.icon}
+                        </span>
+                        {cat.name}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          cat.saveDir?.trim() ? 'bg-emerald-100 text-emerald-800' : st.badge
+                        }`}
+                      >
+                        {cat.saveDir?.trim() ? 'Custom Folder' : 'Auto Default'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={cat.saveDir}
+                        placeholder={`Auto: ${autoDir}`}
+                        onChange={(e) =>
+                          setCatList((prev) =>
+                            prev.map((x) =>
+                              x.name === cat.name ? { ...x, saveDir: e.target.value } : x
+                            )
+                          )
+                        }
+                        className="min-w-0 flex-1 rounded-lg border border-[#C1CCDF] bg-white px-2.5 py-1.5 font-mono text-[11px] text-[#094154] placeholder:text-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleBrowseCategory}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#C5B095]/75 bg-[#C5B095]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#7A572C] transition-colors hover:bg-[#C5B095]/30"
+                      >
+                        <FolderOpen size={12} /> Browse
+                      </button>
+                      {cat.saveDir?.trim() && (
+                        <button
+                          type="button"
+                          title="Reset to automatic default folder"
+                          onClick={() =>
+                            setCatList((prev) =>
+                              prev.map((x) => (x.name === cat.name ? { ...x, saveDir: '' } : x))
+                            )
+                          }
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#C1CCDF] bg-white px-2 py-1.5 text-[11px] font-semibold text-[#094154]/70 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 

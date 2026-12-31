@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import api, { type ChildWindowConfig } from './services/bridge';
+import { LanguageProvider } from './i18n';
 import { MainPage } from './pages/MainPage';
 import { ChildWindowPage } from './pages/ChildWindowPage';
 
@@ -25,11 +26,11 @@ export const App: React.FC = () => {
     return <div className="h-screen w-screen bg-[#F8FAFC]" />;
   }
 
-  if (childCfg.isChild) {
-    return <ChildWindowPage config={childCfg} />;
-  }
-
-  return <MainPage />;
+  return (
+    <LanguageProvider>
+      {childCfg.isChild ? <ChildWindowPage config={childCfg} /> : <MainPage />}
+    </LanguageProvider>
+  );
 };
 
 export default App;

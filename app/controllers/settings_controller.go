@@ -114,6 +114,9 @@ func (c *SettingsController) SaveSettings(s models.AppSettings) error {
 	if s.MaxConcurrentDownloads < 1 {
 		s.MaxConcurrentDownloads = 1
 	}
+	if s.Language != "id" {
+		s.Language = "en"
+	}
 	if err := c.settingRepo.SaveAppSettings(s); err != nil {
 		return err
 	}

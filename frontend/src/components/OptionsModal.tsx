@@ -17,8 +17,10 @@ import {
   RotateCcw,
   Info,
   AlertTriangle,
+  Languages,
 } from 'lucide-react';
-import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
+import type { AppLanguage, AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
+import { useI18n } from '../i18n';
 import api from '../services/bridge';
 
 type OptionsTab = 'general' | 'categories' | 'saveto' | 'speed' | 'bridge';
@@ -42,8 +44,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
   onSaveSettings,
   onUpdateCategory,
 }) => {
+  const { t, tCat, setLang } = useI18n();
   const [tab, setTab] = useState<OptionsTab>(initialTab);
-  const [form, setForm] = useState<AppSettings>({ ...settings });
+  const [form, setForm] = useState<AppSettings>({ ...settings, language: settings.language || 'en' });
   const [catList, setCatList] = useState<Category[]>(categories.map((c) => ({ ...c })));
   const [saving, setSaving] = useState(false);
   const [confirmDisableBridge, setConfirmDisableBridge] = useState(false);
@@ -79,7 +82,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
     setSaving(true);
     try {
       const bps = form.globalSpeedLimitOn ? Math.max(0, Math.round(Number(limitKB) * 1024)) : 0;
-      await onSaveSettings({ ...form, globalSpeedLimitBps: bps });
+      const nextLang: AppLanguage = form.language === 'id' ? 'id' : 'en';
+      await onSaveSettings({ ...form, language: nextLang, globalSpeedLimitBps: bps });
+      setLang(nextLang);
       for (const c of catList) {
         const orig = categories.find((x) => x.name === c.name);
         if (orig && (orig.extensions !== c.extensions || orig.saveDir !== c.saveDir)) {
@@ -106,11 +111,11 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 pt-2.5">
         <div className="flex items-center gap-1">
           {[
-            { id: 'general' as OptionsTab, label: 'General & Connection', icon: <SlidersHorizontal size={13} />, accent: 'border-[#2BA1B9]', iconCls: 'text-[#2BA1B9]' },
-            { id: 'categories' as OptionsTab, label: 'File Types', icon: <FolderCog size={13} />, accent: 'border-[#8C6839]', iconCls: 'text-[#8C6839]' },
-            { id: 'saveto' as OptionsTab, label: 'Save To', icon: <FolderInput size={13} />, accent: 'border-violet-600', iconCls: 'text-violet-600' },
-            { id: 'speed' as OptionsTab, label: 'Speed Limiter', icon: <Gauge size={13} />, accent: 'border-amber-600', iconCls: 'text-amber-600' },
-            { id: 'bridge' as OptionsTab, label: 'Localhost Bridge', icon: <Radio size={13} />, accent: 'border-emerald-600', iconCls: 'text-emerald-600' },
+            { id: 'general' as OptionsTab, label: t('options.tabGeneral'), icon: <SlidersHorizontal size={13} />, accent: 'border-[#2BA1B9]', iconCls: 'text-[#2BA1B9]' },
+            { id: 'categories' as OptionsTab, label: t('options.tabFileTypes'), icon: <FolderCog size={13} />, accent: 'border-[#8C6839]', iconCls: 'text-[#8C6839]' },
+            { id: 'saveto' as OptionsTab, label: t('options.tabSaveTo'), icon: <FolderInput size={13} />, accent: 'border-violet-600', iconCls: 'text-violet-600' },
+            { id: 'speed' as OptionsTab, label: t('options.tabSpeed'), icon: <Gauge size={13} />, accent: 'border-amber-600', iconCls: 'text-amber-600' },
+            { id: 'bridge' as OptionsTab, label: t('options.tabBridge'), icon: <Radio size={13} />, accent: 'border-emerald-600', iconCls: 'text-emerald-600' },
           ].map((t) => (
             <button
               key={t.id}
@@ -133,8 +138,29 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
         <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
           {tab === 'general' && (
             <div className="space-y-4">
+              {/* Language Selector Card */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-[#2BA1B9]/35 bg-gradient-to-r from-[#F8FAFC] to-[#2BA1B9]/6 px-3.5 py-2.5">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#2BA1B9]/15 text-[#2BA1B9]">
+                    <Languages size={15} />
+                  </span>
+                  <div>
+                    <div className="font-semibold text-[#094154]">{t('options.languageLabel')}</div>
+                    <div className="text-[11px] text-[#094154]/60">{t('options.languageHint')}</div>
+                  </div>
+                </div>
+                <select
+                  value={form.language || 'en'}
+                  onChange={(e) => setForm({ ...form, language: (e.target.value === 'id' ? 'id' : 'en') as AppLanguage })}
+                  className="rounded-xl border border-[#2BA1B9]/45 bg-white px-3 py-1.5 text-xs font-semibold text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none"
+                >
+                  <option value="en">English (Default)</option>
+                  <option value="id">Bahasa Indonesia</option>
+                </select>
+              </div>
+
               <div className="space-y-1.5 rounded-xl border border-[#C1CCDF]/70 bg-[#F8FAFC]/70 p-3.5">
-                <label className="block font-semibold text-[#094154]">Default Download Directory</label>
+                <label className="block font-semibold text-[#094154]">{t('options.defaultDir')}</label>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -147,14 +173,14 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     onClick={handleBrowse}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5B095]/75 bg-[#C5B095]/15 px-3 py-2 font-semibold text-[#094154] transition-colors hover:bg-[#C5B095]/30"
                   >
-                    <FolderOpen size={14} className="text-[#8C6839]" /> Browse
+                    <FolderOpen size={14} className="text-[#8C6839]" /> {t('common.browse')}
                   </button>
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#094154]">Default Connections</label>
+                  <label className="block font-semibold text-[#094154]">{t('options.defaultConnections')}</label>
                   <select
                     value={form.defaultConnections}
                     onChange={(e) => setForm({ ...form, defaultConnections: Number(e.target.value) })}
@@ -162,14 +188,14 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   >
                     {[1, 2, 4, 8, 12, 16, 24, 32].map((n) => (
                       <option key={n} value={n}>
-                        {n} connections
+                        {t('options.connectionsOption', { count: n })}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#094154]">Max Concurrent</label>
+                  <label className="block font-semibold text-[#094154]">{t('options.maxConcurrent')}</label>
                   <input
                     type="number"
                     min={1}
@@ -181,7 +207,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#094154]">Chunk Retries</label>
+                  <label className="block font-semibold text-[#094154]">{t('options.chunkRetries')}</label>
                   <input
                     type="number"
                     min={0}
@@ -194,7 +220,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block font-semibold text-[#094154]">Default User-Agent</label>
+                <label className="block font-semibold text-[#094154]">{t('options.defaultUa')}</label>
                 <input
                   type="text"
                   value={form.userAgent}
@@ -212,7 +238,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     className="h-4 w-4 shrink-0 cursor-pointer accent-[#2BA1B9]"
                   />
                   <span className="font-medium text-[#094154]">
-                    Automatically open Download Progress window when starting a new download
+                    {t('options.autoOpenProgress')}
                   </span>
                 </div>
 
@@ -224,7 +250,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     className="h-4 w-4 shrink-0 cursor-pointer accent-[#2BA1B9]"
                   />
                   <span className="font-medium text-[#094154]">
-                    Organize downloaded files into category subfolders (Compressed, Video, Music, etc.)
+                    {t('options.categorizeSubfolders')}
                   </span>
                 </div>
               </div>
@@ -236,7 +262,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-violet-100 text-violet-600">
                       <Film size={13} />
                     </span>
-                    <span>Video Extractor Engine (YouTube &amp; 1000+ Sites)</span>
+                    <span>{t('options.videoEngineTitle')}</span>
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                         mediaTools?.ytDlpReady
@@ -245,14 +271,16 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                       }`}
                     >
                       {mediaTools?.ytDlpDownloading || updatingEngine
-                        ? 'Updating...'
+                        ? t('options.engineUpdating')
                         : mediaTools?.ytDlpReady
-                        ? 'Ready'
-                        : 'Auto-setup on first video'}
+                        ? t('options.engineReady')
+                        : t('options.engineAutoSetup')}
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] text-[#094154]/65">
-                    Click <span className="font-semibold text-violet-700">{mediaTools?.ytDlpReady ? 'Update' : 'Install Now'}</span> to refresh video detection for YouTube &amp; 1000+ sites if extraction fails.
+                    {t('options.engineDesc', {
+                      action: mediaTools?.ytDlpReady ? t('options.engineUpdateBtn') : t('options.engineInstallBtn'),
+                    })}
                   </p>
                 </div>
                 <button
@@ -262,7 +290,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-violet-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50"
                 >
                   <RefreshCw size={12} className={updatingEngine || mediaTools?.ytDlpDownloading ? 'animate-spin' : ''} />
-                  {mediaTools?.ytDlpReady ? 'Update' : 'Install Now'}
+                  {mediaTools?.ytDlpReady ? t('options.engineUpdateBtn') : t('options.engineInstallBtn')}
                 </button>
               </div>
             </div>
@@ -271,7 +299,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
           {tab === 'categories' && (
             <div className="space-y-3">
               <p className="text-[#094154]/70">
-                Files are automatically sorted into categories based on comma-separated extensions:
+                {t('options.fileTypesIntro')}
               </p>
               {catList
                 .filter((c) => c.name !== 'General')
@@ -318,10 +346,10 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                           <span className={`flex h-6 w-6 items-center justify-center rounded-lg ${st.badge}`}>
                             {st.icon}
                           </span>
-                          {cat.name}
+                          {tCat(cat.name)}
                         </span>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.badge}`}>
-                          Automatic extension matching
+                          {t('options.autoExtMatch')}
                         </span>
                       </div>
                       <input
@@ -343,7 +371,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
           {tab === 'saveto' && (
             <div className="space-y-3">
               <div className="rounded-xl border border-violet-200/75 bg-violet-50/45 px-3.5 py-2.5 text-[11.5px] text-[#094154]/80">
-                Set a custom default folder for each download category. Leave empty to use the automatic folder inside{' '}
+                {t('options.saveToIntroPrefix')}{' '}
                 <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10.5px] text-[#094154]">
                   {form.defaultSaveDir}
                 </code>.
@@ -408,14 +436,14 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                         <span className={`flex h-6 w-6 items-center justify-center rounded-lg ${st.badge}`}>
                           {st.icon}
                         </span>
-                        {cat.name}
+                        {tCat(cat.name)}
                       </span>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                           cat.saveDir?.trim() ? 'bg-emerald-100 text-emerald-800' : st.badge
                         }`}
                       >
-                        {cat.saveDir?.trim() ? 'Custom Folder' : 'Auto Default'}
+                        {cat.saveDir?.trim() ? t('options.customFolder') : t('options.autoDefault')}
                       </span>
                     </div>
 
@@ -423,7 +451,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                       <input
                         type="text"
                         value={cat.saveDir}
-                        placeholder={`Auto: ${autoDir}`}
+                        placeholder={`${t('common.auto')}: ${autoDir}`}
                         onChange={(e) =>
                           setCatList((prev) =>
                             prev.map((x) =>
@@ -438,12 +466,12 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                         onClick={handleBrowseCategory}
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#C5B095]/75 bg-[#C5B095]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[#7A572C] transition-colors hover:bg-[#C5B095]/30"
                       >
-                        <FolderOpen size={12} /> Browse
+                        <FolderOpen size={12} /> {t('common.browse')}
                       </button>
                       {cat.saveDir?.trim() && (
                         <button
                           type="button"
-                          title="Reset to automatic default folder"
+                          title={t('options.resetDefaultFolder')}
                           onClick={() =>
                             setCatList((prev) =>
                               prev.map((x) => (x.name === cat.name ? { ...x, saveDir: '' } : x))
@@ -465,9 +493,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             <div className="space-y-4">
               <div className="flex items-center justify-between rounded-xl border border-[#C5B095]/65 bg-[#C5B095]/12 p-4">
                 <div>
-                  <div className="font-bold text-[#094154]">Enable Global Speed Limiter</div>
+                  <div className="font-bold text-[#094154]">{t('options.enableGlobalLimiter')}</div>
                   <div className="mt-0.5 text-[11px] text-[#094154]/65">
-                    Shared token bucket cap across all active downloads simultaneously.
+                    {t('options.enableGlobalLimiterDesc')}
                   </div>
                 </div>
                 <button
@@ -486,7 +514,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               </div>
 
               <div className={`space-y-1.5 ${form.globalSpeedLimitOn ? '' : 'opacity-50 pointer-events-none'}`}>
-                <label className="block font-semibold text-[#094154]">Global Maximum Speed (KB/sec)</label>
+                <label className="block font-semibold text-[#094154]">{t('options.globalMaxSpeed')}</label>
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
@@ -495,7 +523,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     onChange={(e) => setLimitKB(e.target.value)}
                     className="w-44 rounded-xl border border-[#C5B095] px-3 py-2 text-xs font-semibold text-[#7A572C] tabular-nums focus:border-[#8C6839] focus:outline-none"
                   />
-                  <span className="font-semibold text-[#8C6839]">KB/sec</span>
+                  <span className="font-semibold text-[#8C6839]">KB/s</span>
                 </div>
               </div>
             </div>
@@ -507,7 +535,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               <div className="flex items-center justify-between gap-4 rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-4">
                 <div>
                   <div className="flex items-center gap-2 font-bold text-[#094154]">
-                    Localhost Browser Extension Bridge
+                    {t('options.bridgeTitle')}
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                         form.bridgeEnabled && bridgeStatus.running
@@ -520,11 +548,11 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                           form.bridgeEnabled && bridgeStatus.running ? 'bg-emerald-500' : 'bg-[#8C6839]'
                         }`}
                       />
-                      {form.bridgeEnabled && bridgeStatus.running ? 'Listening' : 'Disabled'}
+                      {form.bridgeEnabled && bridgeStatus.running ? t('options.bridgeListening') : t('options.bridgeDisabled')}
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] leading-relaxed text-[#094154]/65">
-                    Allows Chrome and Firefox extensions to send download links, video streams, and cookies directly to NGUN-X.
+                    {t('options.bridgeDesc')}
                   </p>
                 </div>
                 <input
@@ -539,7 +567,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               <div className="flex items-start gap-2.5 rounded-xl border border-[#2BA1B9]/30 bg-[#2BA1B9]/6 px-3.5 py-3">
                 <Info size={16} className="mt-0.5 shrink-0 text-[#2BA1B9]" />
                 <p className="text-[11.5px] leading-relaxed text-[#094154]/80">
-                  Chrome and Firefox extensions will automatically connect to NGUN-X whenever the bridge is enabled and the port matches.
+                  {t('options.bridgeInfo')}
                 </p>
               </div>
 
@@ -547,9 +575,9 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
               <div className="flex items-center justify-between rounded-xl border border-[#C1CCDF]/75 bg-white px-4 py-3">
                 <div>
                   <div className="text-[11px] font-bold uppercase tracking-wider text-[#4D909D]">
-                    Advanced
+                    {t('options.advanced')}
                   </div>
-                  <div className="mt-0.5 font-semibold text-[#094154]">Port (restart to change)</div>
+                  <div className="mt-0.5 font-semibold text-[#094154]">{t('options.bridgePort')}</div>
                 </div>
                 <input
                   type="number"
@@ -571,7 +599,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             onClick={onClose}
             className="rounded-xl px-4 py-2 text-xs font-semibold text-[#094154]/70 hover:bg-[#C1CCDF]/30"
           >
-            Cancel
+            {t('common.cancel')}
           </button>
           <button
             type="button"
@@ -580,7 +608,7 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#4D909D] disabled:opacity-50"
           >
             <Save size={14} />
-            Save Options
+            {t('options.saveOptions')}
           </button>
         </div>
 
@@ -596,18 +624,12 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                   </span>
                   <div>
                     <h3 className="text-sm font-bold text-[#094154]">
-                      Disable Browser Extension Bridge?
+                      {t('options.disableBridgeTitle')}
                     </h3>
                     <ul className="mt-2.5 list-disc space-y-1.5 pl-4 text-[11.5px] leading-relaxed text-[#094154]/80">
-                      <li>
-                        Browser extensions (Chrome &amp; Firefox) will not be able to connect to NGUN-X or capture download links automatically.
-                      </li>
-                      <li>
-                        Files downloaded through your browser will fall back to the browser&apos;s built-in download manager.
-                      </li>
-                      <li>
-                        Manual downloads (pasting links directly in NGUN-X) will continue to work normally.
-                      </li>
+                      <li>{t('options.disableBridgeB1')}</li>
+                      <li>{t('options.disableBridgeB2')}</li>
+                      <li>{t('options.disableBridgeB3')}</li>
                     </ul>
                   </div>
                 </div>
@@ -621,14 +643,14 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                     }}
                     className="rounded-xl border border-[#C5B095] bg-[#C5B095]/15 px-3.5 py-2 text-xs font-semibold text-[#7A572C] transition-colors hover:bg-[#C5B095]/30"
                   >
-                    Disable Bridge
+                    {t('options.disableBridgeBtn')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDisableBridge(false)}
                     className="rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#094154]"
                   >
-                    Keep Enabled
+                    {t('options.keepEnabledBtn')}
                   </button>
                 </div>
               </div>

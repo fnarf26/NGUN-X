@@ -2,12 +2,42 @@ package repositories
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"ngun-x/app/models"
 	"ngun-x/config"
 )
+
+func normalizeLanguage(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "id" || strings.HasPrefix(v, "id-") || strings.HasPrefix(v, "id_") || v == "indonesian" {
+		return "id"
+	}
+	return "en"
+}
+
+func detectInstallerLanguage(dataDir string) string {
+	var candidates []string
+	if dataDir != "" {
+		candidates = append(candidates, filepath.Join(dataDir, "language.txt"))
+	}
+	if exePath, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), "language.txt"))
+	}
+	for _, p := range candidates {
+		if raw, err := os.ReadFile(p); err == nil {
+			trimmed := strings.TrimSpace(string(raw))
+			if trimmed != "" {
+				return normalizeLanguage(trimmed)
+			}
+		}
+	}
+	return "en"
+}
 
 // SettingRepository stores and retrieves application preferences in SQLite.
 type SettingRepository struct {
@@ -71,6 +101,7 @@ func (r *SettingRepository) LoadAppSettings() (models.AppSettings, error) {
 		CategorizeSubfolders:   true,
 		MaxRetries:             r.dlCfg.MaxRetries,
 		ShowTrayNotifications:  true,
+		Language:               detectInstallerLanguage(r.appCfg.DataDir),
 	}
 
 	if v, ok := raw["default_save_dir"]; ok && v != "" {
@@ -119,6 +150,9 @@ func (r *SettingRepository) LoadAppSettings() (models.AppSettings, error) {
 	if v, ok := raw["show_tray_notifications"]; ok {
 		s.ShowTrayNotifications = v == "true"
 	}
+	if v, ok := raw["language"]; ok && strings.TrimSpace(v) != "" {
+		s.Language = normalizeLanguage(v)
+	}
 
 	return s, nil
 }
@@ -138,6 +172,7 @@ func (r *SettingRepository) SaveAppSettings(s models.AppSettings) error {
 		"categorize_subfolders":    strconv.FormatBool(s.CategorizeSubfolders),
 		"max_retries":              strconv.Itoa(s.MaxRetries),
 		"show_tray_notifications":  strconv.FormatBool(s.ShowTrayNotifications),
+		"language":                 normalizeLanguage(s.Language),
 	}
 
 	tx, err := r.db.Begin()

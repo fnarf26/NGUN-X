@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
 import api from '../services/bridge';
+import { useI18n } from '../i18n';
 import type { UpdateCheckResult, UpdateDownloadState } from '../types';
 import { formatBytes, formatSpeed } from '../utils/format';
 
@@ -23,6 +24,7 @@ interface AboutModalProps {
 }
 
 export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
+  const { t } = useI18n();
   const [appVersion, setAppVersion] = useState('1.2.0');
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
@@ -86,11 +88,11 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           const st = await api.updater.startDownload();
           setDlState(st);
         } catch (dlErr: any) {
-          setCheckError(dlErr?.message || 'Gagal memulai unduhan pembaruan.');
+          setCheckError(dlErr?.message || t('about.errStartDownload'));
         }
       }
     } catch (err: any) {
-      setCheckError(err?.message || 'Gagal memeriksa pembaruan dari GitHub.');
+      setCheckError(err?.message || t('about.errCheck'));
     } finally {
       setChecking(false);
     }
@@ -122,7 +124,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
       await api.updater.install();
     } catch (err: any) {
       setInstalling(false);
-      setCheckError(err?.message || 'Gagal menjalankan installer pembaruan.');
+      setCheckError(err?.message || t('about.errInstall'));
     }
   };
 
@@ -146,7 +148,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 NGUN<span className="text-[#2BA1B9]">-X</span>
               </div>
               <div className="text-[11px] text-white/80">
-                Cross-Platform Download Manager
+                {t('about.subtitle')}
               </div>
             </div>
           </div>
@@ -156,8 +158,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
         </div>
 
         <p className="leading-relaxed text-[#094154]/80">
-          <strong>NGUN-X</strong> is a native cross-platform (Windows &amp; Linux) high-speed segmented
-          download manager engineered with Go, Wails v2, React, and WAL-mode SQLite.
+          <strong>NGUN-X</strong> {t('about.description')}
         </p>
 
         {/* Architecture Highlights */}
@@ -165,17 +166,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           <div className="rounded-xl border border-[#C1CCDF]/80 bg-white p-2.5 shadow-2xs">
             <Cpu size={17} className="mx-auto mb-1 text-[#2BA1B9]" />
             <div className="font-bold">Go Engine</div>
-            <div className="text-[10px] text-[#094154]/60">HTTP Multi-Thread</div>
+            <div className="text-[10px] text-[#094154]/60">{t('about.goEngineSub')}</div>
           </div>
           <div className="rounded-xl border border-[#C1CCDF]/80 bg-white p-2.5 shadow-2xs">
             <Database size={17} className="mx-auto mb-1 text-[#8C6839]" />
             <div className="font-bold">SQLite WAL</div>
-            <div className="text-[10px] text-[#094154]/60">Persistent Resume</div>
+            <div className="text-[10px] text-[#094154]/60">{t('about.sqliteSub')}</div>
           </div>
           <div className="rounded-xl border border-[#C1CCDF]/80 bg-white p-2.5 shadow-2xs">
             <Globe size={17} className="mx-auto mb-1 text-emerald-600" />
             <div className="font-bold">Local Bridge</div>
-            <div className="text-[10px] text-[#094154]/60">HTTP + WS :45890</div>
+            <div className="text-[10px] text-[#094154]/60">{t('about.bridgeSub')}</div>
           </div>
         </div>
 
@@ -187,7 +188,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 <Sparkles size={15} />
               </span>
               <div>
-                <div className="text-[12px] font-bold text-[#094154]">Pembaruan Aplikasi</div>
+                <div className="text-[12px] font-bold text-[#094154]">{t('about.updateTitle')}</div>
                 <div className="text-[10.5px] text-[#4D909D]">GitHub Releases • fnarf26/NGUN-X</div>
               </div>
             </div>
@@ -204,7 +205,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 ) : (
                   <RefreshCw size={13} />
                 )}
-                {checking ? 'Memeriksa...' : 'Check Update'}
+                {checking ? t('about.checking') : t('about.checkUpdate')}
               </button>
             )}
           </div>
@@ -214,9 +215,9 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
             <div className="mt-3 flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/90 px-3 py-2.5 text-emerald-800">
               <CheckCircle2 size={18} className="shrink-0 text-emerald-600" />
               <div className="leading-snug">
-                <div className="text-[12px] font-bold">Aplikasi sudah paling terbaru!</div>
+                <div className="text-[12px] font-bold">{t('about.upToDateTitle')}</div>
                 <div className="text-[10.5px] text-emerald-700/90">
-                  Kamu sedang menggunakan NGUN-X versi terbaru (<span className="font-mono font-semibold">v{appVersion}</span>).
+                  {t('about.upToDateDesc', { version: `v${appVersion}` })}
                 </div>
               </div>
             </div>
@@ -229,7 +230,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 <div className="flex min-w-0 items-center gap-1.5">
                   <Download size={14} className="shrink-0 animate-bounce text-[#2BA1B9]" />
                   <span className="truncate text-[11.5px] font-bold text-[#094154]">
-                    Mengunduh NGUN-X v{dlState.latestVersion || checkResult?.latestVersion}...
+                    {t('about.downloadingUpdate', { version: dlState.latestVersion || checkResult?.latestVersion || '' })}
                   </span>
                 </div>
                 <span className="shrink-0 rounded-full bg-[#2BA1B9] px-2 py-0.5 font-mono text-[10.5px] font-bold text-white tabular-nums">
@@ -257,7 +258,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 </span>
                 <div className="flex items-center gap-2.5">
                   <span className="font-semibold text-[#2BA1B9]">
-                    {dlState.transferRate > 0 ? formatSpeed(dlState.transferRate) : 'Menghubungkan...'}
+                    {dlState.transferRate > 0 ? formatSpeed(dlState.transferRate) : t('about.connecting')}
                   </span>
                   <button
                     type="button"
@@ -265,7 +266,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                     className="inline-flex items-center gap-0.5 rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-700 transition-colors hover:bg-rose-100"
                   >
                     <X size={11} />
-                    Batal
+                    {t('common.cancel')}
                   </button>
                 </div>
               </div>
@@ -281,13 +282,13 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-[12px] font-bold text-[#094154]">
-                    Pembaruan v{dlState.latestVersion || checkResult?.latestVersion} Siap Dipasang!
+                    {t('about.readyTitle', { version: dlState.latestVersion || checkResult?.latestVersion || '' })}
                   </div>
                   <div className="mt-0.5 truncate font-mono text-[10px] text-[#4D909D]" title={dlState.assetName}>
                     {dlState.assetName} ({formatBytes(dlState.totalSize || dlState.downloaded)})
                   </div>
                   <p className="mt-1 text-[10.5px] leading-snug text-[#094154]/75">
-                    Klik <strong>Install Update Sekarang</strong> untuk langsung memperbarui. NGUN-X akan menutup sementara saat proses instalasi berjalan.
+                    {t('about.readyDesc')}
                   </p>
                 </div>
               </div>
@@ -298,7 +299,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                   onClick={handleCancelDownload}
                   className="rounded-lg border border-[#C1CCDF] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#094154]/75 transition-colors hover:bg-slate-100"
                 >
-                  Nanti
+                  {t('common.later')}
                 </button>
                 <button
                   type="button"
@@ -306,7 +307,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
                   className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 via-[#2BA1B9] to-[#094154] px-3.5 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition-all hover:brightness-105 active:scale-[0.98]"
                 >
                   <Rocket size={13} />
-                  Install Update Sekarang
+                  {t('about.installNow')}
                 </button>
               </div>
             </div>
@@ -317,7 +318,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
             <div className="mt-3 flex items-center gap-2.5 rounded-lg border border-[#C5B095] bg-[#C5B095]/15 px-3 py-2.5 text-[#7A592F]">
               <Loader2 size={16} className="shrink-0 animate-spin text-[#2BA1B9]" />
               <div className="text-[11.5px] font-semibold">
-                Menjalankan installer &amp; menutup NGUN-X untuk memasang pembaruan...
+                {t('about.installing')}
               </div>
             </div>
           )}
@@ -327,7 +328,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
             <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">
               <AlertCircle size={15} className="mt-0.5 shrink-0" />
               <div className="text-[11px] leading-snug">
-                {checkError || dlState.errorMessage || 'Terjadi kesalahan saat memproses pembaruan.'}
+                {checkError || dlState.errorMessage || t('about.errGeneric')}
               </div>
             </div>
           )}
@@ -344,7 +345,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ onClose }) => {
           onClick={onClose}
           className="rounded-xl bg-[#094154] px-5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#2BA1B9]"
         >
-          Close
+          {t('common.close')}
         </button>
       </div>
     </div>

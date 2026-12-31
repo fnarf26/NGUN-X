@@ -180,6 +180,8 @@ export interface Queue {
   activeCount: number;
 }
 
+export type AppLanguage = 'en' | 'id';
+
 export interface AppSettings {
   defaultSaveDir: string;
   defaultConnections: number;
@@ -193,6 +195,7 @@ export interface AppSettings {
   categorizeSubfolders: boolean;
   maxRetries: number;
   showTrayNotifications: boolean;
+  language: AppLanguage;
 }
 
 export interface BridgeStatus {

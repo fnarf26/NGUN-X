@@ -194,6 +194,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   categorizeSubfolders: false,
   maxRetries: 3,
   showTrayNotifications: true,
+  language: 'en',
 };
 
 const api = {

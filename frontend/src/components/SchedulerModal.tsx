@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Play, Square, Plus, Save } from 'lucide-react';
 import type { Queue } from '../types';
+import { useI18n } from '../i18n';
 
 interface SchedulerModalProps {
   queues: Queue[];
@@ -19,6 +20,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
   onStartQueue,
   onStopQueue,
 }) => {
+  const { t } = useI18n();
   const [selectedName, setSelectedName] = useState(queues[0]?.name || 'Main Download Queue');
   const activeQueue = queues.find((q) => q.name === selectedName) ?? queues[0];
   const [draft, setDraft] = useState<Queue | null>(activeQueue ? { ...activeQueue } : null);
@@ -54,7 +56,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
           {/* Left Queue List */}
           <div className="col-span-2 flex flex-col bg-[#F8FAFC] p-3.5">
             <span className="mb-2 text-[10px] font-bold uppercase tracking-wider text-[#4D909D]">
-              Queues
+              {t('scheduler.queues')}
             </span>
             <div className="flex-1 space-y-1">
               {queues.map((q) => {
@@ -89,7 +91,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                 type="text"
                 value={newQueueName}
                 onChange={(e) => setNewQueueName(e.target.value)}
-                placeholder="New queue..."
+                placeholder={t('scheduler.newQueuePlaceholder')}
                 className="min-w-0 flex-1 rounded-lg border border-[#C1CCDF] bg-white px-2.5 py-1.5 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
               />
               <button
@@ -97,7 +99,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                 disabled={creating || !newQueueName.trim()}
                 onClick={handleAddQueue}
                 className="rounded-lg bg-[#2BA1B9] p-1.5 text-white hover:bg-[#4D909D] disabled:opacity-45"
-                title="Create new queue"
+                title={t('scheduler.createQueueTitle')}
               >
                 <Plus size={14} />
               </button>
@@ -111,7 +113,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                 <div>
                   <h4 className="text-sm font-bold text-[#094154]">{draft.name}</h4>
                   <p className="text-[11px] text-[#094154]/60">
-                    {draft.itemCount} items • {draft.activeCount} active
+                    {t('scheduler.queueMeta', { items: draft.itemCount, active: draft.activeCount })}
                   </p>
                 </div>
                 {draft.isRunning ? (
@@ -120,7 +122,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                     onClick={() => onStopQueue(draft.name)}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[#C5B095] px-3 py-1.5 text-xs font-bold text-[#094154] hover:opacity-90"
                   >
-                    <Square size={12} /> Stop Now
+                    <Square size={12} /> {t('scheduler.stopNow')}
                   </button>
                 ) : (
                   <button
@@ -128,14 +130,14 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                     onClick={() => onStartQueue(draft.name)}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#4D909D]"
                   >
-                    <Play size={12} /> Start Now
+                    <Play size={12} /> {t('scheduler.startNow')}
                   </button>
                 )}
               </div>
 
               <div className="space-y-1.5">
                 <label className="block font-semibold text-[#094154]">
-                  Simultaneous downloads in this queue
+                  {t('scheduler.simultaneous')}
                 </label>
                 <input
                   type="number"
@@ -155,13 +157,13 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                     onChange={(e) => setDraft({ ...draft, scheduleEnabled: e.target.checked })}
                     className="h-4 w-4 accent-[#2BA1B9]"
                   />
-                  Enable automatic daily schedule
+                  {t('scheduler.enableDaily')}
                 </label>
 
                 <div className={`grid grid-cols-2 gap-3 ${draft.scheduleEnabled ? '' : 'opacity-45 pointer-events-none'}`}>
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-[#094154]/70">
-                      Start queue at
+                      {t('scheduler.startAt')}
                     </label>
                     <input
                       type="time"
@@ -172,7 +174,7 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-[#094154]/70">
-                      Stop queue at
+                      {t('scheduler.stopAt')}
                     </label>
                     <input
                       type="time"
@@ -194,14 +196,14 @@ export const SchedulerModal: React.FC<SchedulerModalProps> = ({
             onClick={onClose}
             className="rounded-xl px-4 py-2 text-xs font-semibold text-[#094154]/70 hover:bg-[#C1CCDF]/30"
           >
-            Close
+            {t('common.close')}
           </button>
           <button
             type="button"
             onClick={handleSave}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#4D909D]"
           >
-            <Save size={14} /> Apply Schedule
+            <Save size={14} /> {t('scheduler.applySchedule')}
           </button>
         </div>
     </div>

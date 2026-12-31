@@ -18,8 +18,11 @@ SetCompressor /SOLID lzma
 !define MUI_ABORTWARNING
 !define MUI_ICON "..\..\..\build\windows\icon.ico"
 !define MUI_UNICON "..\..\..\build\windows\icon.ico"
+!define MUI_LANGDLL_ALLLANGUAGES
+!define MUI_LANGDLL_WINDOWTITLE "Select Setup Language — ${PRODUCT_NAME}"
+!define MUI_LANGDLL_INFO "Choose your preferred language for the installer and ${PRODUCT_NAME} (default: English)."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch ${PRODUCT_NAME} now"
+!define MUI_FINISHPAGE_RUN_TEXT "$(DESC_LaunchNow)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -29,7 +32,16 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
+; English listed first = default language
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Indonesian"
+
+LangString DESC_LaunchNow ${LANG_ENGLISH} "Launch ${PRODUCT_NAME} now"
+LangString DESC_LaunchNow ${LANG_INDONESIAN} "Jalankan ${PRODUCT_NAME} sekarang"
+
+Function .onInit
+  !insertmacro MUI_LANGDLL_DISPLAY
+FunctionEnd
 
 Section "NGUN-X Core" SecCore
   SetOutPath "$INSTDIR"
@@ -47,6 +59,18 @@ Section "NGUN-X Core" SecCore
 
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Persist chosen setup language (en / id) so NGUN-X uses it on first launch
+  StrCpy $0 "en"
+  StrCmp $LANGUAGE ${LANG_INDONESIAN} 0 +2
+  StrCpy $0 "id"
+  FileOpen $1 "$INSTDIR\language.txt" w
+  FileWrite $1 $0
+  FileClose $1
+  CreateDirectory "$APPDATA\NGUN-X"
+  FileOpen $1 "$APPDATA\NGUN-X\language.txt" w
+  FileWrite $1 $0
+  FileClose $1
 
   ; Register Chrome/Edge/Brave/Firefox Native Messaging host for auto-launch downloads
   ExecWait '"$INSTDIR\${PRODUCT_EXE}" --register-native-host'
@@ -76,6 +100,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\ngun-x.exe"
   Delete "$INSTDIR\yt-dlp.exe"
+  Delete "$INSTDIR\language.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\extension"
   RMDir "$INSTDIR"

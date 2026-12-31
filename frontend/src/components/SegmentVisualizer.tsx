@@ -1,6 +1,7 @@
 import React from 'react';
 import type { ChunkProgress } from '../types';
 import { formatBytes } from '../utils/format';
+import { useI18n } from '../i18n';
 
 interface SegmentVisualizerProps {
   chunks: ChunkProgress[];
@@ -8,6 +9,7 @@ interface SegmentVisualizerProps {
 }
 
 export const SegmentVisualizer: React.FC<SegmentVisualizerProps> = ({ chunks, totalSize }) => {
+  const { t } = useI18n();
   const safeChunks: ChunkProgress[] =
     chunks.length > 0
       ? chunks
@@ -45,20 +47,20 @@ export const SegmentVisualizer: React.FC<SegmentVisualizerProps> = ({ chunks, to
     <div className="space-y-2">
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold text-[#094154]">
-          Start positions and download progress by connections
+          {t('progress.segmentTitle')}
         </span>
         <div className="flex items-center gap-3 text-[10px] font-medium text-[#094154]/65">
           <span className="flex items-center gap-1">
             <span className="h-2 w-2 rounded-xs bg-[#2BA1B9]" />
-            Active
+            {t('progress.segmentActive')}
           </span>
           <span className="flex items-center gap-1">
             <span className="h-2 w-2 rounded-xs bg-emerald-500" />
-            Completed
+            {t('progress.segmentCompleted')}
           </span>
           <span className="flex items-center gap-1">
             <span className="h-2 w-2 rounded-xs bg-[#C5B095]" />
-            Paused
+            {t('progress.segmentPaused')}
           </span>
         </div>
       </div>

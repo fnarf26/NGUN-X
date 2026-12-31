@@ -2,6 +2,7 @@ import React from 'react';
 import { CheckCircle2, FileCheck2, FolderOpen } from 'lucide-react';
 import type { Download } from '../types';
 import { formatBytes } from '../utils/format';
+import { useI18n } from '../i18n';
 
 interface DownloadCompleteModalProps {
   download: Download;
@@ -16,6 +17,7 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
   onOpenFolder,
   onClose,
 }) => {
+  const { t } = useI18n();
   const handleOpenFile = async () => {
     await onOpenFile(download.id);
     onClose();
@@ -36,7 +38,7 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className="text-sm font-bold text-[#094154]">Download complete</span>
+              <span className="text-sm font-bold text-[#094154]">{t('complete.title')}</span>
               <span className="rounded-full bg-[#2BA1B9]/15 px-2 py-0.5 text-[11px] font-bold text-[#094154] tabular-nums">
                 {formatBytes(download.totalSize || download.downloaded)}
               </span>
@@ -49,7 +51,7 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
 
         {/* Saved File Path */}
         <div className="space-y-1">
-          <label className="block text-[11px] font-semibold text-[#094154]/65">Saved as</label>
+          <label className="block text-[11px] font-semibold text-[#094154]/65">{t('complete.savedAs')}</label>
           <input
             type="text"
             readOnly
@@ -60,7 +62,7 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
         </div>
       </div>
 
-      {/* IDM-style Action Buttons */}
+      {/* Action Buttons */}
       <div className="flex items-center justify-end gap-2 border-t border-[#C1CCDF]/75 bg-[#F8FAFC] px-5 py-3">
         <button
           type="button"
@@ -68,7 +70,7 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
           className="inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-[#2BA1B9]/25 transition-colors hover:bg-[#4D909D]"
         >
           <FileCheck2 size={14} />
-          Open
+          {t('common.open')}
         </button>
         <button
           type="button"
@@ -76,14 +78,14 @@ export const DownloadCompleteModal: React.FC<DownloadCompleteModalProps> = ({
           className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:bg-[#2BA1B9]/10"
         >
           <FolderOpen size={14} className="text-[#4D909D]" />
-          Open Folder
+          {t('common.openFolder')}
         </button>
         <button
           type="button"
           onClick={onClose}
           className="rounded-xl px-4 py-2 text-xs font-semibold text-[#094154]/75 transition-colors hover:bg-[#C1CCDF]/35"
         >
-          Close
+          {t('common.close')}
         </button>
       </div>
     </div>

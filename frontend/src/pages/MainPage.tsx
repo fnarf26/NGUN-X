@@ -12,6 +12,7 @@ import type {
   ToastMessage,
 } from '../types';
 import api from '../services/bridge';
+import { useI18n } from '../i18n';
 import { MenuBar } from '../components/MenuBar';
 import { Toolbar } from '../components/Toolbar';
 import { Sidebar } from '../components/Sidebar';
@@ -32,6 +33,7 @@ const INITIAL_SETTINGS: AppSettings = {
   categorizeSubfolders: false,
   maxRetries: 3,
   showTrayNotifications: true,
+  language: 'en',
 };
 
 const INITIAL_BRIDGE: BridgeStatus = {
@@ -44,6 +46,7 @@ const INITIAL_BRIDGE: BridgeStatus = {
 };
 
 export const MainPage: React.FC = () => {
+  const { t, tCat } = useI18n();
   const [downloads, setDownloads] = useState<Download[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [summary, setSummary] = useState<CategorySummary>({
@@ -68,6 +71,8 @@ export const MainPage: React.FC = () => {
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const pushToast = useCallback((type: ToastMessage['type'], title: string, detail?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -196,7 +201,7 @@ export const MainPage: React.FC = () => {
         refreshMetadata();
         if (dl.completionAction?.notify !== false && !dl.completionAction?.quitApp) {
           api.window.openChild('complete', dl.id).catch(() => {
-            pushToast('success', 'Download Complete', dl.fileName);
+            pushToast('success', tRef.current('toast.downloadComplete'), dl.fileName);
           });
         }
       })
@@ -236,8 +241,8 @@ export const MainPage: React.FC = () => {
         const count = payload?.openCount || 1;
         pushToast(
           'warning',
-          'Tutup window tambahan terlebih dahulu',
-          `Masih ada ${count} window yang terbuka. Tutup window tersebut sebelum menutup aplikasi utama.`
+          tRef.current('toast.closeChildTitle'),
+          tRef.current('toast.closeChildDetail', { count })
         );
       })
     );
@@ -313,19 +318,19 @@ export const MainPage: React.FC = () => {
   const filterTitle = useMemo(() => {
     switch (activeFilter.kind) {
       case 'all':
-        return 'All Downloads';
+        return t('filter.all');
       case 'category':
-        return `All Downloads / ${activeFilter.category}`;
+        return t('filter.category', { category: tCat(activeFilter.category) });
       case 'unfinished':
-        return 'Unfinished Downloads';
+        return t('filter.unfinished');
       case 'finished':
-        return 'Finished Downloads';
+        return t('filter.finished');
       case 'queues':
-        return 'All Queues';
+        return t('filter.queues');
       case 'queue':
-        return `Queues / ${activeFilter.queueName}`;
+        return t('filter.queue', { queue: activeFilter.queueName });
     }
-  }, [activeFilter]);
+  }, [activeFilter, t, tCat]);
 
   const selectedDownloads = useMemo(
     () => downloads.filter((d) => selectedIds.includes(d.id)),
@@ -391,15 +396,15 @@ export const MainPage: React.FC = () => {
 
   const handleStopAll = async () => {
     await api.downloads.stopAll();
-    pushToast('info', 'All Downloads Paused', 'Progress saved safely to SQLite.');
+    pushToast('info', t('toast.allPausedTitle'), t('toast.allPausedDetail'));
   };
 
   const handleDeleteCompleted = async () => {
     try {
       const removed = await api.downloads.deleteCompleted();
-      pushToast('info', 'Completed Cleared', `Removed ${removed} completed record(s) from list.`);
+      pushToast('info', t('toast.completedClearedTitle'), t('toast.completedClearedDetail', { count: removed }));
     } catch (err: any) {
-      pushToast('error', 'Action Failed', err?.message || String(err));
+      pushToast('error', t('toast.actionFailed'), err?.message || String(err));
     }
   };
 
@@ -408,19 +413,19 @@ export const MainPage: React.FC = () => {
       (d) => d.queueName === name && d.status !== 'completed'
     );
     if (!hasPendingInQueue) {
-      pushToast('warning', 'Tidak Ada Antrian', `Tidak ada daftar antrian di ${name}.`);
+      pushToast('warning', t('toast.noQueueTitle'), t('toast.noQueueDetail', { queue: name }));
       return;
     }
     await api.queues.start(name);
     refreshMetadata();
-    pushToast('info', 'Queue Started', name);
+    pushToast('info', t('toast.queueStarted'), name);
   };
 
   const handleStopQueue = async (name?: string) => {
     const target = name ?? queues.find((q) => q.isRunning)?.name ?? activeQueueName;
     await api.queues.stop(target);
     refreshMetadata();
-    pushToast('warning', 'Queue Stopped', target);
+    pushToast('warning', t('toast.queueStopped'), target);
   };
 
   const handleToggleGlobalLimiter = async () => {
@@ -429,7 +434,7 @@ export const MainPage: React.FC = () => {
     await api.settings.setGlobalSpeedLimit(nextOn, bps);
     pushToast(
       'info',
-      nextOn ? 'Global Speed Limiter Enabled' : 'Global Speed Limiter Disabled'
+      nextOn ? t('toast.limiterEnabled') : t('toast.limiterDisabled')
     );
   };
 
@@ -437,7 +442,7 @@ export const MainPage: React.FC = () => {
     try {
       await api.downloads.openFile(dl.id);
     } catch (err: any) {
-      pushToast('error', 'Cannot Open File', err?.message || String(err));
+      pushToast('error', t('toast.cannotOpenFile'), err?.message || String(err));
     }
   };
 
@@ -445,7 +450,7 @@ export const MainPage: React.FC = () => {
     try {
       await api.downloads.openFolder(dl.id);
     } catch (err: any) {
-      pushToast('error', 'Cannot Open Folder', err?.message || String(err));
+      pushToast('error', t('toast.cannotOpenFolder'), err?.message || String(err));
     }
   };
 
@@ -553,7 +558,7 @@ export const MainPage: React.FC = () => {
           onOpenFolder={() => handleOpenFolder(contextMenu.dl)}
           onCopyUrl={() => {
             navigator.clipboard?.writeText(contextMenu.dl.url);
-            pushToast('info', 'URL Copied');
+            pushToast('info', t('toast.urlCopied'));
           }}
           onDelete={() => openDeleteConfirmWindow(selectedIds.length ? selectedIds : [contextMenu.dl.id])}
         />

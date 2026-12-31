@@ -23,6 +23,7 @@ import type {
   Queue,
 } from '../types';
 import { formatBytes } from '../utils/format';
+import { useI18n } from '../i18n';
 import api from '../services/bridge';
 
 interface AddUrlModalProps {
@@ -78,6 +79,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   onClose,
   onSubmit,
 }) => {
+  const { t, tCat } = useI18n();
   const [url, setUrl] = useState(initialUrl);
   const [fileName, setFileName] = useState('');
   const [saveDir, setSaveDir] = useState(settings.defaultSaveDir);
@@ -183,7 +185,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
   const submitDownload = async (startImmediately: boolean) => {
     const trimmed = url.trim();
     if (!trimmed) {
-      setProbeError('Please enter a valid HTTP or HTTPS download URL.');
+      setProbeError(t('addUrl.invalidUrl'));
       return;
     }
     setSubmitting(true);
@@ -234,7 +236,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
           {/* URL Input + Inspect */}
           <div className="space-y-1.5">
             <label className="block font-semibold text-[#094154]">
-              Download Address (File URL or Video Page URL)
+              {t('addUrl.addressLabel')}
             </label>
             <div className="flex gap-2">
               <input
@@ -249,7 +251,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                   }
                 }}
                 onKeyDown={(e) => e.key === 'Enter' && runProbe(url)}
-                placeholder="https://example.com/file.zip or https://www.youtube.com/watch?v=..."
+                placeholder={t('addUrl.addressPlaceholder')}
                 className="flex-1 rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] placeholder-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
               />
               <button
@@ -263,7 +265,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 ) : (
                   <Search size={14} className="text-[#2BA1B9]" />
                 )}
-                {probing ? 'Detecting...' : 'Inspect'}
+                {probing ? t('addUrl.detecting') : t('addUrl.inspect')}
               </button>
             </div>
           </div>
@@ -295,10 +297,10 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                   <div className="flex items-center gap-1.5">
                     <span className="inline-flex items-center gap-1 rounded-full bg-[#2BA1B9] px-2 py-0.5 text-[10px] font-bold text-white">
                       <Sparkles size={10} />
-                      {probeInfo.media.platform} Video Detected
+                      {t('addUrl.videoDetected', { platform: probeInfo.media.platform })}
                     </span>
                     <span className="text-[10px] font-medium text-[#4D909D]">
-                      {probeInfo.media.formats.length} formats found
+                      {t('addUrl.formatsFound', { count: probeInfo.media.formats.length })}
                     </span>
                   </div>
                   <h4
@@ -318,13 +320,14 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               {/* Quality / Stream Format Selector */}
               <div className="space-y-1.5">
                 <label className="flex items-center justify-between text-[11px] font-semibold text-[#094154]">
-                  <span>Select Quality / Format</span>
+                  <span>{t('addUrl.selectQuality')}</span>
                   {selectedMediaFormat && (
                     <span className="font-bold text-[#2BA1B9] tabular-nums">
-                      Est.{' '}
-                      {formatBytes(
-                        (selectedMediaFormat.fileSize || 0) + (selectedMediaFormat.audioSize || 0)
-                      )}
+                      {t('addUrl.estSize', {
+                        size: formatBytes(
+                          (selectedMediaFormat.fileSize || 0) + (selectedMediaFormat.audioSize || 0)
+                        ),
+                      })}
                     </span>
                   )}
                 </label>
@@ -363,7 +366,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                             isSelected ? 'text-[#C1CCDF]' : 'text-[#094154]/70'
                           }`}
                         >
-                          {totalEst > 0 ? formatBytes(totalEst) : 'Stream'}
+                          {totalEst > 0 ? formatBytes(totalEst) : t('addUrl.stream')}
                         </span>
                       </button>
                     );
@@ -379,33 +382,30 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2BA1B9]/40 bg-[#2BA1B9]/8 px-3.5 py-2.5 text-[11px] text-[#094154]">
                 <div className="flex items-center gap-3">
                   <span>
-                    Size:{' '}
+                    {t('addUrl.sizeLabel')}{' '}
                     <strong className="tabular-nums">
-                      {probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : 'Unknown'}
+                      {probeInfo.fileSize > 0 ? formatBytes(probeInfo.fileSize) : t('common.unknown')}
                     </strong>
                   </span>
                   <span>
-                    Category: <strong>{probeInfo.category}</strong>
+                    {t('addUrl.categoryLabel')} <strong>{tCat(probeInfo.category)}</strong>
                   </span>
                 </div>
                 <span className="inline-flex items-center gap-1 font-semibold">
                   {probeInfo.resumeCapable ? (
                     <>
-                      <ShieldCheck size={13} className="text-[#2BA1B9]" /> Multi-thread Ready
+                      <ShieldCheck size={13} className="text-[#2BA1B9]" /> {t('addUrl.multiThreadReady')}
                     </>
                   ) : (
                     <>
-                      <ShieldAlert size={13} className="text-[#C5B095]" /> Single Stream
+                      <ShieldAlert size={13} className="text-[#C5B095]" /> {t('addUrl.singleStream')}
                     </>
                   )}
                 </span>
               </div>
               {probeInfo.contentType?.toLowerCase().includes('text/html') && (
                 <div className="rounded-xl border border-[#C5B095]/60 bg-[#C5B095]/15 px-3.5 py-2 text-[11px] leading-relaxed text-[#094154]">
-                  This page loads its video dynamically via browser scripts / embedded player. Open
-                  this URL in Chrome or Firefox and play the video — the{' '}
-                  <strong>NGUN-X browser extension</strong> will capture the HLS/MP4 stream and its
-                  resolutions automatically.
+                  {t('addUrl.dynamicPageHint')}
                 </div>
               )}
             </div>
@@ -420,27 +420,27 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
           {/* File Name & Category */}
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-2 space-y-1.5">
-              <label className="block font-semibold text-[#094154]">Save As (Optional)</label>
+              <label className="block font-semibold text-[#094154]">{t('addUrl.saveAsLabel')}</label>
               <input
                 type="text"
                 value={fileName}
                 onChange={(e) => setFileName(e.target.value)}
-                placeholder="Auto-detected from server or video title"
+                placeholder={t('addUrl.saveAsPlaceholder')}
                 className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] placeholder-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="block font-semibold text-[#094154]">Category</label>
+              <label className="block font-semibold text-[#094154]">{t('addUrl.category')}</label>
               <select
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
                 className="w-full rounded-xl border border-[#C1CCDF] bg-white px-3 py-2 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
               >
-                <option value="">Auto Detect</option>
+                <option value="">{t('addUrl.autoDetect')}</option>
                 {categories.map((c) => (
                   <option key={c.name} value={c.name}>
-                    {c.name}
+                    {tCat(c.name)}
                   </option>
                 ))}
               </select>
@@ -449,7 +449,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
 
           {/* Destination Directory */}
           <div className="space-y-1.5">
-            <label className="block font-semibold text-[#094154]">Save To Directory</label>
+            <label className="block font-semibold text-[#094154]">{t('addUrl.saveToDir')}</label>
             <div className="flex gap-2">
               <input
                 type="text"
@@ -466,7 +466,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3 py-2 font-semibold text-[#094154] transition-colors hover:border-[#4D909D] hover:bg-[#C1CCDF]/25"
               >
                 <FolderOpen size={14} className="text-[#4D909D]" />
-                Browse
+                {t('common.browse')}
               </button>
             </div>
           </div>
@@ -474,7 +474,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
           {/* Queue & Connections */}
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <label className="block font-semibold text-[#094154]">Queue</label>
+              <label className="block font-semibold text-[#094154]">{t('addUrl.queue')}</label>
               <select
                 value={queueName}
                 onChange={(e) => setQueueName(e.target.value)}
@@ -490,9 +490,9 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="font-semibold text-[#094154]">Connections</label>
+                <label className="font-semibold text-[#094154]">{t('addUrl.connections')}</label>
                 <span className="rounded-md bg-[#2BA1B9]/15 px-1.5 py-0.5 text-[11px] font-bold text-[#094154] tabular-nums">
-                  {connections} threads
+                  {t('addUrl.threads', { count: connections })}
                 </span>
               </div>
               <input
@@ -508,12 +508,12 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
 
           {/* Description */}
           <div className="space-y-1.5">
-            <label className="block font-semibold text-[#094154]">Description</label>
+            <label className="block font-semibold text-[#094154]">{t('addUrl.description')}</label>
             <input
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Optional note about this file..."
+              placeholder={t('addUrl.descPlaceholder')}
               className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs text-[#094154] placeholder-[#094154]/40 focus:border-[#2BA1B9] focus:outline-none"
             />
           </div>
@@ -525,7 +525,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               onClick={() => setShowAdvanced((v) => !v)}
               className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-[#094154]"
             >
-              <span>Advanced Headers (Cookies, User-Agent, Referer)</span>
+              <span>{t('addUrl.advancedHeaders')}</span>
               {showAdvanced ? (
                 <ChevronUp size={15} className="text-[#4D909D]" />
               ) : (
@@ -536,7 +536,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               <div className="space-y-2.5 border-t border-[#C1CCDF]/70 p-3.5">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
-                    Cookies
+                    {t('addUrl.cookies')}
                   </label>
                   <input
                     type="text"
@@ -548,7 +548,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
-                    Referer
+                    {t('addUrl.referer')}
                   </label>
                   <input
                     type="text"
@@ -560,13 +560,13 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[#094154]/75">
-                    Custom User-Agent
+                    {t('addUrl.customUa')}
                   </label>
                   <input
                     type="text"
                     value={userAgent}
                     onChange={(e) => setUserAgent(e.target.value)}
-                    placeholder="Leave blank to use default NGUN-X User-Agent"
+                    placeholder={t('addUrl.customUaPlaceholder')}
                     className="w-full rounded-lg border border-[#C1CCDF] bg-white px-2.5 py-1.5 text-xs text-[#094154] focus:border-[#2BA1B9] focus:outline-none"
                   />
                 </div>
@@ -584,7 +584,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#C1CCDF] bg-white px-4 py-2 text-xs font-semibold text-[#094154] transition-colors hover:border-[#4D909D] hover:bg-[#C1CCDF]/20 disabled:opacity-45"
           >
             <Clock size={14} className="text-[#4D909D]" />
-            Download Later
+            {t('addUrl.downloadLater')}
           </button>
 
           <div className="flex items-center gap-2">
@@ -593,7 +593,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               onClick={onClose}
               className="rounded-xl px-4 py-2 text-xs font-semibold text-[#094154]/70 hover:bg-[#C1CCDF]/30"
             >
-              Cancel
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -606,7 +606,7 @@ export const AddUrlModal: React.FC<AddUrlModalProps> = ({
               ) : (
                 <DownloadIcon size={14} />
               )}
-              Start Download
+              {t('addUrl.startDownload')}
             </button>
           </div>
         </div>

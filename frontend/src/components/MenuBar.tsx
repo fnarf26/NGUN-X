@@ -18,6 +18,7 @@ import {
   Radio,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
+import { useI18n } from '../i18n';
 import type { BridgeStatus, Download } from '../types';
 import { formatSpeed } from '../utils/format';
 
@@ -77,6 +78,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
   onOpenAbout,
   onQuit,
 }) => {
+  const { t } = useI18n();
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
 
@@ -104,53 +106,61 @@ export const MenuBar: React.FC<MenuBarProps> = ({
 
   const menus: Record<MenuKey, MenuItem[]> = {
     Tasks: [
-      { label: 'Add new download...', shortcut: 'Ctrl+N', icon: <Plus size={14} />, onClick: onAddUrl },
+      { label: t('menu.addNewDownload'), shortcut: 'Ctrl+N', icon: <Plus size={14} />, onClick: onAddUrl },
       { divider: true },
-      { label: 'Scheduler & Queues...', icon: <CalendarClock size={14} />, onClick: onOpenScheduler },
-      { label: 'Options', shortcut: 'Ctrl+,', icon: <Settings size={14} />, onClick: onOpenOptions },
+      { label: t('menu.schedulerQueues'), icon: <CalendarClock size={14} />, onClick: onOpenScheduler },
+      { label: t('menu.options'), shortcut: 'Ctrl+,', icon: <Settings size={14} />, onClick: onOpenOptions },
       { divider: true },
-      { label: 'Exit NGUN-X', shortcut: 'Alt+F4', icon: <LogOut size={14} />, danger: true, onClick: onQuit },
+      { label: t('menu.exitApp'), shortcut: 'Alt+F4', icon: <LogOut size={14} />, danger: true, onClick: onQuit },
     ],
     File: [
-      { label: 'Open file', icon: <FileCheck2 size={14} />, disabled: !canOpenFile, onClick: onOpenFile },
-      { label: 'Open containing folder', icon: <FolderOpen size={14} />, disabled: !hasSelection, onClick: onOpenFolder },
+      { label: t('menu.openFile'), icon: <FileCheck2 size={14} />, disabled: !canOpenFile, onClick: onOpenFile },
+      { label: t('menu.openContainingFolder'), icon: <FolderOpen size={14} />, disabled: !hasSelection, onClick: onOpenFolder },
       { divider: true },
-      { label: 'Remove selected', shortcut: 'Del', icon: <Trash2 size={14} />, disabled: !hasSelection, danger: true, onClick: onDelete },
+      { label: t('menu.removeSelected'), shortcut: 'Del', icon: <Trash2 size={14} />, disabled: !hasSelection, danger: true, onClick: onDelete },
     ],
     Downloads: [
-      { label: 'Resume selected', icon: <Play size={14} />, disabled: !hasSelection || isSelectedActive || canOpenFile, onClick: onResume },
-      { label: 'Stop selected', icon: <Square size={14} />, disabled: !isSelectedActive, onClick: onStop },
-      { label: 'Stop all downloads', icon: <OctagonX size={14} />, onClick: onStopAll },
+      { label: t('menu.resumeSelected'), icon: <Play size={14} />, disabled: !hasSelection || isSelectedActive || canOpenFile, onClick: onResume },
+      { label: t('menu.stopSelected'), icon: <Square size={14} />, disabled: !isSelectedActive, onClick: onStop },
+      { label: t('menu.stopAllDownloads'), icon: <OctagonX size={14} />, onClick: onStopAll },
       { divider: true },
-      { label: 'Delete completed', icon: <CheckCheck size={14} />, onClick: onDeleteCompleted },
+      { label: t('menu.deleteCompleted'), icon: <CheckCheck size={14} />, onClick: onDeleteCompleted },
       { divider: true },
       {
-        label: bridgeStatus.globalSpeedLimitOn ? 'Disable Speed Limiter' : 'Enable Speed Limiter',
+        label: bridgeStatus.globalSpeedLimitOn ? t('menu.disableSpeedLimiter') : t('menu.enableSpeedLimiter'),
         icon: <Gauge size={14} />,
         checked: bridgeStatus.globalSpeedLimitOn,
         onClick: onToggleGlobalLimiter,
       },
-      { label: 'Options...', icon: <Settings size={14} />, onClick: onOpenOptions },
+      { label: t('menu.optionsDots'), icon: <Settings size={14} />, onClick: onOpenOptions },
     ],
     View: [
       {
-        label: 'Categories Sidebar',
+        label: t('menu.categoriesSidebar'),
         icon: <PanelLeft size={14} />,
         checked: showSidebar,
         onClick: onToggleSidebar,
       },
       {
-        label: 'Toolbar Labels',
+        label: t('menu.toolbarLabels'),
         icon: <Tag size={14} />,
         checked: showToolbarLabels,
         onClick: onToggleToolbarLabels,
       },
     ],
     Help: [
-      { label: 'Localhost Bridge Info', icon: <Radio size={14} />, onClick: onOpenOptions },
+      { label: t('menu.localhostBridgeInfo'), icon: <Radio size={14} />, onClick: onOpenOptions },
       { divider: true },
-      { label: 'About NGUN-X', icon: <Info size={14} />, onClick: onOpenAbout },
+      { label: t('menu.aboutApp'), icon: <Info size={14} />, onClick: onOpenAbout },
     ],
+  };
+
+  const menuLabels: Record<MenuKey, string> = {
+    Tasks: t('menu.tasks'),
+    File: t('menu.file'),
+    Downloads: t('menu.downloads'),
+    View: t('menu.view'),
+    Help: t('menu.help'),
   };
 
   const menuKeys: MenuKey[] = ['Tasks', 'File', 'Downloads', 'View', 'Help'];
@@ -184,7 +194,7 @@ export const MenuBar: React.FC<MenuBarProps> = ({
                       : 'text-white/85 hover:bg-white/10 hover:text-white'
                   }`}
                 >
-                  {key}
+                  {menuLabels[key]}
                 </button>
 
                 {isOpen && (

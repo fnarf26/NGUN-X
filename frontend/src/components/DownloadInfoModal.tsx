@@ -15,6 +15,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import api from '../services/bridge';
+import { useI18n } from '../i18n';
 import type { AddDownloadRequest, AppSettings, Category } from '../types';
 import { formatBytes } from '../utils/format';
 
@@ -143,6 +144,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
   onStartDownload,
   onDownloadLater,
 }) => {
+  const { t, tCat } = useI18n();
   const initialFile = initialRequest.fileName || '';
   const initialCategory =
     initialRequest.category && initialRequest.category !== 'General'
@@ -260,7 +262,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
       }
       onClose();
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to add download');
+      setErrorMsg(err?.message || t('dlInfo.failedAdd'));
       setSubmitting(null);
     }
   };
@@ -287,7 +289,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
         <div className="flex min-w-0 flex-col justify-between gap-1.5">
           {/* URL */}
           <div className={rowCls}>
-            <span className={labelCls}>URL</span>
+            <span className={labelCls}>{t('dlInfo.url')}</span>
             <div className="flex h-7 min-w-0 items-center gap-1 rounded-lg border border-[#C1CCDF] bg-white px-2 shadow-2xs">
               <input
                 type="text"
@@ -299,7 +301,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyUrl}
-                title="Copy URL"
+                title={t('common.copyUrl')}
                 className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[#4D909D] transition-colors hover:bg-[#2BA1B9]/12 hover:text-[#2BA1B9]"
               >
                 {copied ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
@@ -309,7 +311,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
 
           {/* Category + File Name */}
           <div className={rowCls}>
-            <span className={labelCls}>Category</span>
+            <span className={labelCls}>{t('dlInfo.category')}</span>
             <div className="grid min-w-0 grid-cols-[136px_minmax(0,1fr)] gap-1.5">
               <div className="relative flex items-center">
                 <span
@@ -322,7 +324,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                 >
                   {categories.map((c) => (
                     <option key={c.name} value={c.name}>
-                      {c.name}
+                      {tCat(c.name)}
                     </option>
                   ))}
                 </select>
@@ -341,7 +343,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
 
           {/* Save As */}
           <div className={rowCls}>
-            <span className={labelCls}>Save As</span>
+            <span className={labelCls}>{t('dlInfo.saveAs')}</span>
             <div className="flex min-w-0 items-center gap-1.5">
               <input
                 type="text"
@@ -356,7 +358,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
               <button
                 type="button"
                 onClick={handleBrowse}
-                title="Browse Folder"
+                title={t('dlInfo.browseFolder')}
                 className="flex h-7 w-9 shrink-0 items-center justify-center rounded-lg border border-[#C5B095] bg-[#C5B095]/15 text-[#7A592F] transition-colors hover:bg-[#C5B095]/30"
               >
                 <FolderOpen size={13} />
@@ -364,7 +366,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
             </div>
           </div>
 
-          {/* Remember Path Warm Sand Box (indented like IDM) */}
+          {/* Remember Path Warm Sand Box */}
           <div className={rowCls}>
             <span />
             <div className="min-w-0 rounded-lg border border-[#C5B095]/55 bg-[#C5B095]/10 px-2.5 py-1">
@@ -376,7 +378,8 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                   className="h-3.5 w-3.5 shrink-0 rounded border-[#C5B095] accent-[#2BA1B9]"
                 />
                 <span className="truncate">
-                  Remember this path for <strong className="text-[#7A592F]">"{category}"</strong> category
+                  {t('dlInfo.rememberPathPrefix')} <strong className="text-[#7A592F]">&quot;{tCat(category)}&quot;</strong>
+                  {t('dlInfo.rememberPathSuffix') ? ` ${t('dlInfo.rememberPathSuffix')}` : ''}
                 </span>
               </label>
               {/* Error replaces the path preview so the window never gets clipped */}
@@ -397,17 +400,17 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
 
           {/* Description */}
           <div className={rowCls}>
-            <span className={labelCls}>Description</span>
+            <span className={labelCls}>{t('dlInfo.description')}</span>
             <input
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Optional note..."
+              placeholder={t('dlInfo.descPlaceholder')}
               className={inputCls}
             />
           </div>
 
-          {/* Actions (IDM order: Later · Start · Cancel) */}
+          {/* Actions (Later · Start · Cancel) */}
           <div className={rowCls}>
             <span />
             <div className="grid grid-cols-3 gap-2.5">
@@ -422,7 +425,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                 ) : (
                   <Clock size={13} />
                 )}
-                Download Later
+                {t('dlInfo.downloadLater')}
               </button>
 
               <button
@@ -436,7 +439,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                 ) : (
                   <DownloadIcon size={13} />
                 )}
-                Start Download
+                {t('dlInfo.startDownload')}
               </button>
 
               <button
@@ -445,7 +448,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
                 onClick={onClose}
                 className="h-8 rounded-lg border border-[#C1CCDF] bg-white px-2 text-[11.5px] font-semibold text-[#094154]/80 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
               >
-                Cancel
+                {t('common.cancel')}
               </button>
             </div>
           </div>
@@ -467,17 +470,17 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
             </span>
 
             <div className="mt-2 text-[9.5px] font-semibold uppercase tracking-wider text-[#4D909D]">
-              Size
+              {t('dlInfo.size')}
             </div>
             <div className="text-[13px] font-bold tabular-nums text-[#094154]">
               {fileSize > 0 ? (
                 formatBytes(fileSize)
               ) : probing ? (
                 <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2BA1B9]">
-                  <Loader2 size={11} className="animate-spin" /> Checking
+                  <Loader2 size={11} className="animate-spin" /> {t('dlInfo.checking')}
                 </span>
               ) : (
-                <span className="text-[11px] font-semibold text-[#8C6839]">Auto</span>
+                <span className="text-[11px] font-semibold text-[#8C6839]">{t('common.auto')}</span>
               )}
             </div>
           </div>
@@ -485,16 +488,16 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
           <div className="w-full space-y-1 border-t border-[#C1CCDF]/45 pt-1.5">
             <div className="inline-flex w-full items-center justify-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
               <ShieldCheck size={11} />
-              {settings.defaultConnections} Conn
+              {t('dlInfo.connBadge', { count: settings.defaultConnections })}
             </div>
             {initialRequest.audioUrl && (
               <div className="rounded-md bg-violet-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-700">
-                Video+Audio
+                {t('dlInfo.videoAudio')}
               </div>
             )}
             {initialRequest.isHls && (
               <div className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800">
-                HLS Stream
+                {t('dlInfo.hlsStream')}
               </div>
             )}
           </div>

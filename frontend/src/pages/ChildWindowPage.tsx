@@ -258,17 +258,17 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
             if (rememberPath && req.category && req.saveDir) {
               const cat = categories.find((c) => c.name === req.category);
               if (cat) {
-                await api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
+                void api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
               }
             }
             await api.downloads.add({ ...req, startImmediately: true, openWindow: true });
-            await api.downloads.deletePending(config.param);
+            void api.downloads.deletePending(config.param).catch(() => {});
           }}
           onDownloadLater={async (req: AddDownloadRequest, rememberPath: boolean) => {
             if (rememberPath && req.category && req.saveDir) {
               const cat = categories.find((c) => c.name === req.category);
               if (cat) {
-                await api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
+                void api.categories.update({ ...cat, saveDir: req.saveDir }).catch(() => {});
               }
             }
             await api.downloads.add({
@@ -277,7 +277,7 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
               startImmediately: false,
               openWindow: false,
             });
-            await api.downloads.deletePending(config.param);
+            void api.downloads.deletePending(config.param).catch(() => {});
           }}
         />
       );

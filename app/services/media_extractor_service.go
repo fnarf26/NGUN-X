@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -109,7 +110,7 @@ func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, 
 	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
 	// Fast path: only use an already-installed yt-dlp so probing never blocks on binary provisioning
 	// (startup warms yt-dlp asynchronously via MediaToolService.EnsureYtDlpAsync).
-	if ytInfo, ytErr := s.extractViaYtDlpWithProvision(ctx, cleanWatchURL, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+	if ytInfo, ytErr := s.extractViaYtDlpWithOptions(ctx, cleanWatchURL, cookies, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 		return ytInfo, nil
 	} else if err == nil {
 		err = ytErr
@@ -126,7 +127,7 @@ func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, 
 func (s *MediaExtractorService) ExtractYouTubeMode(ctx context.Context, rawURL, videoID, cookies string, preferYtDlp bool) (*models.MediaInfo, error) {
 	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
 	if preferYtDlp {
-		ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL)
+		ytInfo, err := s.extractViaYtDlpWithCookies(ctx, cleanWatchURL, cookies)
 		if err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 			return ytInfo, nil
 		}
@@ -197,7 +198,7 @@ func (s *MediaExtractorService) extractYouTubeInnerTube(ctx context.Context, raw
 		},
 	}
 
-	subCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	subCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
 	type ytResult struct {
@@ -703,10 +704,18 @@ func (s *MediaExtractorService) findOrProvisionYtDlp(ctx context.Context) string
 
 // extractViaYtDlp invokes yt-dlp (auto-provisioning it if missing) to support YouTube + 1000+ video sites.
 func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL string) (*models.MediaInfo, error) {
-	return s.extractViaYtDlpWithProvision(ctx, rawURL, true)
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, "", true)
+}
+
+func (s *MediaExtractorService) extractViaYtDlpWithCookies(ctx context.Context, rawURL, cookies string) (*models.MediaInfo, error) {
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, cookies, true)
 }
 
 func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context, rawURL string, provision bool) (*models.MediaInfo, error) {
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, "", provision)
+}
+
+func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, rawURL, cookies string, provision bool) (*models.MediaInfo, error) {
 	bin := ""
 	if provision {
 		bin = s.findOrProvisionYtDlp(ctx)
@@ -717,21 +726,116 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		return nil, fmt.Errorf("yt-dlp not available")
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	cookieFile := ""
+	if strings.TrimSpace(cookies) != "" {
+		if path, err := writeNetscapeCookiesFile(rawURL, cookies); err == nil && path != "" {
+			cookieFile = path
+			defer func() { _ = os.Remove(cookieFile) }()
+		}
+	}
 
-	// Use -4 (--force-ipv4) to avoid 20s+ IPv6 stalls on dual-stack ISP networks
-	cmd := exec.CommandContext(cmdCtx, bin, "-4", "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
-	hideConsoleWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		// Fallback without -4 for IPv6-only networks
-		cmd2 := exec.CommandContext(cmdCtx, bin, "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
-		hideConsoleWindow(cmd2)
-		out, err = cmd2.Output()
+	runOnce := func(timeout time.Duration, extraArgs ...string) ([]byte, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		args := append([]string{}, extraArgs...)
+		args = append(args, "--socket-timeout", "10", "--extractor-retries", "1", "--dump-single-json", "--no-playlist", "--no-warnings")
+		if cookieFile != "" {
+			args = append(args, "--cookies", cookieFile)
+		}
+		args = append(args, rawURL)
+
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(cmdCtx, bin, args...)
+		cmd.WaitDelay = 2 * time.Second
+		hideConsoleWindow(cmd)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil && stdout.Len() > 0 {
+			return stdout.Bytes(), nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		detail := conciseYtDlpError(stderr.String())
+		if cmdCtx.Err() != nil {
+			if detail != "" {
+				return nil, fmt.Errorf("%w (%s)", cmdCtx.Err(), detail)
+			}
+			return nil, cmdCtx.Err()
+		}
+		if detail != "" {
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s", err, detail)
+			}
+			return nil, fmt.Errorf("%s", detail)
+		}
 		if err != nil {
 			return nil, err
 		}
+		return nil, fmt.Errorf("yt-dlp produced empty output")
+	}
+
+	_, isYTURL := s.IsYouTubeURL(rawURL)
+
+	// Attempt 1: For YouTube, tv_samsung returns full MP4+M4A Range-capable streams ~40% faster
+	// than yt-dlp's default multi-client sequence (avoids redundant visionos fetch).
+	var out []byte
+	var err error
+	if isYTURL {
+		out, err = runOnce(25*time.Second, "--extractor-args", "youtube:player_client=tv_samsung")
+	} else {
+		out, err = runOnce(35 * time.Second)
+	}
+	if err != nil && ctx.Err() == nil {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "not a bot") || strings.Contains(lowerErr, "sign in") {
+			// IPv4 exit IP was bot-checked (common on shared VPN/WARP); retry over IPv6 cleanly.
+			if isYTURL {
+				if out6, err6 := runOnce(20*time.Second, "-6", "--extractor-args", "youtube:player_client=tv_samsung"); err6 == nil {
+					out, err = out6, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+			if err != nil {
+				if out6, err6 := runOnce(25*time.Second, "-6"); err6 == nil {
+					out, err = out6, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		} else {
+			// For YouTube, first fall back to yt-dlp default clients if tv_samsung failed.
+			if isYTURL {
+				if outDef, errDef := runOnce(30 * time.Second); errDef == nil {
+					out, err = outDef, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				} else {
+					err = errDef
+				}
+			}
+			if err != nil {
+				// Fallback to -4 for ISPs where IPv6 stalls or is unroutable.
+				if out4, err4 := runOnce(30*time.Second, "-4"); err4 == nil {
+					out, err = out4, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				} else if strings.Contains(strings.ToLower(err4.Error()), "not a bot") {
+					if out6, err6 := runOnce(20*time.Second, "-6"); err6 == nil {
+						out, err = out6, nil
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	type ytdlpFmt struct {
@@ -1360,4 +1464,109 @@ func detectMediaExt(rawURL string) string {
 	default:
 		return "mp4"
 	}
+}
+
+func writeNetscapeCookiesFile(rawURL, rawCookies string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", nil
+	}
+
+	var domains []string
+	if host == "youtu.be" || host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") || strings.HasSuffix(host, ".googlevideo.com") {
+		domains = []string{".youtube.com", ".google.com"}
+	} else {
+		base := strings.TrimPrefix(strings.TrimPrefix(host, "www."), "m.")
+		if !strings.HasPrefix(base, ".") {
+			base = "." + base
+		}
+		domains = []string{base}
+	}
+
+	type cookieKV struct{ name, val string }
+	var parsed []cookieKV
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(rawCookies, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, val, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		val = strings.TrimSpace(val)
+		if name == "" || strings.ContainsAny(name, "\r\n\t") || strings.ContainsAny(val, "\r\n\t") {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "path", "domain", "expires", "max-age", "samesite", "secure", "httponly":
+			continue
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		parsed = append(parsed, cookieKV{name: name, val: val})
+	}
+	if len(parsed) == 0 {
+		return "", nil
+	}
+
+	var buf strings.Builder
+	buf.WriteString("# Netscape HTTP Cookie File\n")
+	for _, dom := range domains {
+		for _, c := range parsed {
+			buf.WriteString(dom)
+			buf.WriteString("\tTRUE\t/\tTRUE\t0\t")
+			buf.WriteString(c.name)
+			buf.WriteByte('\t')
+			buf.WriteString(c.val)
+			buf.WriteByte('\n')
+		}
+	}
+
+	f, err := os.CreateTemp("", "ngunx-cookies-*.txt")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.WriteString(buf.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func conciseYtDlpError(stderrText string) string {
+	lines := strings.Split(stderrText, "\n")
+	var lastNonEmpty, lastError string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		lastNonEmpty = t
+		if strings.HasPrefix(t, "ERROR:") {
+			lastError = strings.TrimSpace(strings.TrimPrefix(t, "ERROR:"))
+		}
+	}
+	msg := lastError
+	if msg == "" {
+		msg = lastNonEmpty
+	}
+	if len(msg) > 220 {
+		msg = msg[:217] + "..."
+	}
+	return msg
 }

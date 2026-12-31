@@ -397,6 +397,10 @@ func (b *BridgeServer) handlePendingDownloads(w http.ResponseWriter, r *http.Req
 	}
 	b.pendingMu.Unlock()
 
+	if b.download != nil {
+		b.download.PrewarmYouTube(req)
+	}
+
 	if b.window != nil {
 		if err := b.window.OpenChildWindow("download-info", token); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

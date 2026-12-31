@@ -85,6 +85,11 @@ func (c *DownloadController) AddDownload(req models.AddDownloadRequest) (*models
 	return c.engine.AddDownload(req)
 }
 
+// PrewarmYouTube starts resolving YouTube streams in the background while Download File Info is open.
+func (c *DownloadController) PrewarmYouTube(req models.AddDownloadRequest) {
+	c.engine.PrewarmYouTubeFromRequest(req)
+}
+
 // StartDownload starts or resumes a download.
 func (c *DownloadController) StartDownload(id string) error {
 	return c.engine.StartDownload(id)

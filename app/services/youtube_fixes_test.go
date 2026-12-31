@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
 	"ngun-x/app/models"
@@ -256,5 +258,43 @@ func TestExtractFromHTMLRejects403SchemaPlaceholder(t *testing.T) {
 	info, err := extractor.ExtractFromHTML(context.Background(), srv.URL+"/video-page", "", "Mozilla/5.0", "")
 	if err == nil || info != nil {
 		t.Fatalf("expected 403 schema placeholder to be rejected, got info=%+v err=%v", info, err)
+	}
+}
+
+func TestWriteNetscapeCookiesFileAndConciseError(t *testing.T) {
+	path, err := writeNetscapeCookiesFile(
+		"https://www.youtube.com/watch?v=1iaForya1p0",
+		"CONSENT=YES+1; SID=abc123; Path=/; Secure; SID=duplicate; BAD=val\nnewline",
+	)
+	if err != nil {
+		t.Fatalf("writeNetscapeCookiesFile failed: %v", err)
+	}
+	if path == "" {
+		t.Fatal("expected non-empty cookie temp file path")
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read cookie file failed: %v", err)
+	}
+	content := string(raw)
+	if !strings.HasPrefix(content, "# Netscape HTTP Cookie File\n") {
+		t.Errorf("missing Netscape header: %q", content)
+	}
+	if !strings.Contains(content, ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n") {
+		t.Errorf("missing .youtube.com SID entry: %q", content)
+	}
+	if !strings.Contains(content, ".google.com\tTRUE\t/\tTRUE\t0\tCONSENT\tYES+1\n") {
+		t.Errorf("missing .google.com CONSENT entry: %q", content)
+	}
+	if strings.Contains(content, "\tPath\t") || strings.Contains(content, "\tBAD\t") {
+		t.Errorf("unexpected attribute or malformed cookie leaked: %q", content)
+	}
+
+	gotErr := conciseYtDlpError("WARNING: minor\nERROR: [youtube] 1iaForya1p0: Sign in to confirm you're not a bot.\n")
+	wantErr := "[youtube] 1iaForya1p0: Sign in to confirm you're not a bot."
+	if gotErr != wantErr {
+		t.Errorf("conciseYtDlpError = %q, want %q", gotErr, wantErr)
 	}
 }

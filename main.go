@@ -168,7 +168,7 @@ func childWindowDimensions(mode string) (title string, width, height, minW, minH
 	case "delete-confirm":
 		return "Confirm Delete — NGUN-X", 460, 260, 380, 230
 	case "about":
-		return "About NGUN-X", 460, 390, 380, 330
+		return "About NGUN-X", 500, 520, 460, 480
 	default:
 		return "NGUN-X", 560, 440, 400, 300
 	}

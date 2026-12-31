@@ -111,12 +111,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }`;
 
   return (
-    <aside className="flex w-44 sm:w-52 md:w-60 shrink-0 flex-col border-r border-[#C1CCDF]/80 bg-[#F8FAFC] select-none">
+    <aside className="flex w-44 sm:w-52 md:w-60 shrink-0 flex-col border-r border-[#C1CCDF]/80 bg-[#F8FAFC]">
       <div className="flex items-center justify-between px-4 pt-3.5 pb-2">
         <span className="text-[11px] font-bold uppercase tracking-wider text-[#4D909D]">
           Categories
         </span>
-        <span className="rounded-full bg-[#C1CCDF]/50 px-2 py-0.5 text-[10px] font-semibold text-[#094154] tabular-nums">
+        <span className="font-mono text-[15px] font-extrabold leading-none tracking-tight text-[#2BA1B9] tabular-nums">
           {summary.allCount}
         </span>
       </div>

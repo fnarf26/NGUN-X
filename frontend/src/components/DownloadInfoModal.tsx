@@ -277,7 +277,7 @@ export const DownloadInfoModal: React.FC<DownloadInfoModalProps> = ({
     'h-7 min-w-0 w-full rounded-lg border border-[#C1CCDF] bg-white px-2 text-[11.5px] text-[#094154] shadow-2xs focus:border-[#2BA1B9] focus:outline-none select-text';
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8FAFC] text-[#094154] select-none">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#F8FAFC] text-[#094154]">
       {/* Subtle 3-color NGUN-X accent strip */}
       <div className="h-[3px] w-full shrink-0 bg-gradient-to-r from-[#094154] via-[#2BA1B9] to-[#C5B095]" />
 

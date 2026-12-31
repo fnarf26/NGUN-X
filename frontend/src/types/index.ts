@@ -213,6 +213,31 @@ export interface MediaToolStatus {
   lastError?: string;
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string;
+  assetUrl: string;
+  assetSize: number;
+  publishedAt: string;
+}
+
+export interface UpdateDownloadState {
+  status: 'idle' | 'downloading' | 'ready' | 'installing' | 'error';
+  latestVersion: string;
+  assetName: string;
+  filePath: string;
+  downloaded: number;
+  totalSize: number;
+  progress: number;
+  transferRate: number;
+  errorMessage?: string;
+}
+
 export type SidebarFilter =
   | { kind: 'all' }
   | { kind: 'category'; category: string }

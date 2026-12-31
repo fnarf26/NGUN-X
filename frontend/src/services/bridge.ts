@@ -10,6 +10,8 @@ import type {
   ProbeResult,
   ProgressSnapshot,
   Queue,
+  UpdateCheckResult,
+  UpdateDownloadState,
 } from '../types';
 
 export interface ChildWindowConfig {
@@ -58,6 +60,12 @@ declare global {
           GetBridgeStatus(): Promise<BridgeStatus>;
           GetMediaToolStatus(): Promise<MediaToolStatus>;
           EnsureVideoEngine(forceUpdate: boolean): Promise<MediaToolStatus>;
+          GetAppVersion(): Promise<string>;
+          CheckForUpdate(): Promise<UpdateCheckResult>;
+          StartUpdateDownload(): Promise<UpdateDownloadState>;
+          GetUpdateStatus(): Promise<UpdateDownloadState>;
+          CancelUpdateDownload(): Promise<void>;
+          InstallUpdate(): Promise<void>;
         };
         QueueController?: {
           ListQueues(): Promise<Queue[]>;
@@ -518,6 +526,54 @@ const api = {
         });
       }
       return { ytDlpReady: false, ytDlpPath: '', ytDlpDownloading: false, ffmpegReady: false, ffmpegPath: '' };
+    },
+  },
+
+  updater: {
+    async version(): Promise<string> {
+      if (window.go?.controllers?.SettingsController?.GetAppVersion) {
+        return window.go.controllers.SettingsController.GetAppVersion();
+      }
+      if (activeChildCfg.isChild) {
+        const res = await bridgeFetch<{ version: string }>('/api/v1/updater/version');
+        return res?.version || '1.2.0';
+      }
+      return '1.2.0';
+    },
+    async check(): Promise<UpdateCheckResult> {
+      if (window.go?.controllers?.SettingsController?.CheckForUpdate) {
+        return window.go.controllers.SettingsController.CheckForUpdate();
+      }
+      return bridgeFetch<UpdateCheckResult>('/api/v1/updater/check');
+    },
+    async startDownload(): Promise<UpdateDownloadState> {
+      if (window.go?.controllers?.SettingsController?.StartUpdateDownload) {
+        return window.go.controllers.SettingsController.StartUpdateDownload();
+      }
+      return bridgeFetch<UpdateDownloadState>('/api/v1/updater/download', {
+        method: 'POST',
+        body: '{}',
+      });
+    },
+    async status(): Promise<UpdateDownloadState> {
+      if (window.go?.controllers?.SettingsController?.GetUpdateStatus) {
+        return window.go.controllers.SettingsController.GetUpdateStatus();
+      }
+      return bridgeFetch<UpdateDownloadState>('/api/v1/updater/status');
+    },
+    async cancel(): Promise<void> {
+      if (window.go?.controllers?.SettingsController?.CancelUpdateDownload) {
+        await window.go.controllers.SettingsController.CancelUpdateDownload();
+        return;
+      }
+      await bridgeFetch('/api/v1/updater/cancel', { method: 'POST', body: '{}' });
+    },
+    async install(): Promise<void> {
+      if (window.go?.controllers?.SettingsController?.InstallUpdate) {
+        await window.go.controllers.SettingsController.InstallUpdate();
+        return;
+      }
+      await bridgeFetch('/api/v1/updater/install', { method: 'POST', body: '{}' });
     },
   },
 

@@ -21,7 +21,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenOptions,
 }) => {
   return (
-    <footer className="flex h-8 shrink-0 items-center justify-between border-t border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 text-[11px] text-[#094154]/80 select-none">
+    <footer className="flex h-8 shrink-0 items-center justify-between border-t border-[#C1CCDF]/80 bg-[#F8FAFC] px-4 text-[11px] text-[#094154]/80">
       <div className="flex items-center gap-3 tabular-nums">
         <span>
           <strong className="text-[#094154]">{totalItems}</strong> downloads

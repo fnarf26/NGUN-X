@@ -238,9 +238,33 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func isBrowserExtensionOrigin(origin string) bool {
+	lower := strings.ToLower(strings.TrimSpace(origin))
+	return strings.HasPrefix(lower, "chrome-extension://") ||
+		strings.HasPrefix(lower, "moz-extension://")
+}
+
+func (b *BridgeServer) isBridgeDisabledForExtension(r *http.Request) bool {
+	if !isBrowserExtensionOrigin(r.Header.Get("Origin")) {
+		return false
+	}
+	if b.settings == nil {
+		return false
+	}
+	cfg, err := b.settings.GetSettings()
+	if err != nil {
+		return false
+	}
+	return !cfg.BridgeEnabled
+}
+
 func (b *BridgeServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -254,6 +278,10 @@ func (b *BridgeServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (b *BridgeServer) handleProbe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
 		return
 	}
 	var payload struct {
@@ -285,6 +313,10 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, list)
 
 	case http.MethodPost:
+		if b.isBridgeDisabledForExtension(r) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
+			return
+		}
 		var req models.AddDownloadRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
@@ -319,6 +351,10 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 func (b *BridgeServer) handlePendingDownloads(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
 		return
 	}
 	var req models.AddDownloadRequest

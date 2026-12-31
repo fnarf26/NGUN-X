@@ -404,6 +404,13 @@ export const MainPage: React.FC = () => {
   };
 
   const handleStartQueue = async (name = activeQueueName) => {
+    const hasPendingInQueue = downloads.some(
+      (d) => d.queueName === name && d.status !== 'completed'
+    );
+    if (!hasPendingInQueue) {
+      pushToast('warning', 'Tidak Ada Antrian', `Tidak ada daftar antrian di ${name}.`);
+      return;
+    }
     await api.queues.start(name);
     refreshMetadata();
     pushToast('info', 'Queue Started', name);
@@ -529,7 +536,7 @@ export const MainPage: React.FC = () => {
         activeCount={activeCount}
         bridgeStatus={effectiveBridgeStatus}
         onToggleGlobalLimiter={handleToggleGlobalLimiter}
-        onOpenOptions={openOptionsWindow}
+        onOpenOptions={() => api.window.openChild('options', 'bridge')}
       />
 
       {/* Right-Click Context Menu */}

@@ -289,6 +289,7 @@ export const ChildWindowPage: React.FC<ChildWindowPageProps> = ({ config }) => {
           settings={settings}
           categories={categories}
           bridgeStatus={bridgeStatus}
+          initialTab={config.param === 'bridge' ? 'bridge' : 'general'}
           onClose={closeSelf}
           onSaveSettings={async (s) => {
             await api.settings.save(s);

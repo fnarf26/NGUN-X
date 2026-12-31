@@ -151,6 +151,9 @@ func (c *SettingsController) GetBridgeStatus() map[string]any {
 			addr = c.bridge.Address()
 		}
 	}
+	if settings, err := c.settingRepo.LoadAppSettings(); err == nil && !settings.BridgeEnabled {
+		running = false
+	}
 	limitOn, limitBPS := c.speedLimiter.GetGlobalLimit()
 	return map[string]any{
 		"running":            running,

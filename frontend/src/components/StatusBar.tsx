@@ -57,7 +57,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         <button
           type="button"
           onClick={onOpenOptions}
-          className="flex items-center gap-1.5 border-l border-[#C1CCDF] pl-3 hover:text-[#2BA1B9]"
+          title="Open Localhost Bridge Settings"
+          className="flex items-center gap-1.5 border-l border-[#C1CCDF] pl-3 transition-colors hover:text-[#2BA1B9]"
         >
           <Radio size={12} className={bridgeStatus.running ? 'text-emerald-600' : 'text-[#C5B095]'} />
           <span>{bridgeStatus.address}</span>

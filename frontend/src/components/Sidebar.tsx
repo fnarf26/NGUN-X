@@ -116,8 +116,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <span className="text-[11px] font-bold uppercase tracking-wider text-[#4D909D]">
           Categories
         </span>
-        <span className="font-mono text-[15px] font-extrabold leading-none tracking-tight text-[#2BA1B9] tabular-nums">
-          {summary.allCount}
+        <span
+          title="Total Categories"
+          className="bg-gradient-to-br from-[#094154] to-[#2BA1B9] bg-clip-text text-[15px] font-bold leading-none tracking-tight text-transparent tabular-nums"
+        >
+          {orderedCategories.length}
         </span>
       </div>
 

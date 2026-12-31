@@ -311,10 +311,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             </div>
             <h3 className="text-sm font-bold text-[#094154]">No downloads in this view</h3>
             <p className="mt-1 max-w-sm text-xs text-[#094154]/60">
-              Click <span className="font-semibold text-[#094154]">Add URL</span> to launch a multi-threaded segmented download, or send links via the local browser bridge at{' '}
-              <code className="rounded bg-[#C1CCDF]/40 px-1.5 py-0.5 text-[11px] text-[#094154]">
-                127.0.0.1:45890
-              </code>.
+              Click <span className="font-semibold text-[#094154]">Add URL</span> to start a high-speed multi-threaded download.
             </p>
             <button
               type="button"

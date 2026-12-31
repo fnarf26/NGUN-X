@@ -6,42 +6,44 @@ import {
   Radio,
   FolderOpen,
   Save,
-  Copy,
-  Check,
   Film,
   RefreshCw,
   FileArchive,
   FileText,
   Music,
   Cpu,
+  Info,
+  AlertTriangle,
 } from 'lucide-react';
 import type { AppSettings, BridgeStatus, Category, MediaToolStatus } from '../types';
 import api from '../services/bridge';
+
+type OptionsTab = 'general' | 'categories' | 'speed' | 'bridge';
 
 interface OptionsModalProps {
   settings: AppSettings;
   categories: Category[];
   bridgeStatus: BridgeStatus;
+  initialTab?: OptionsTab;
   onClose: () => void;
   onSaveSettings: (s: AppSettings) => Promise<void>;
   onUpdateCategory: (cat: Category) => Promise<void>;
 }
 
-type OptionsTab = 'general' | 'categories' | 'speed' | 'bridge';
-
 export const OptionsModal: React.FC<OptionsModalProps> = ({
   settings,
   categories,
   bridgeStatus,
+  initialTab = 'general',
   onClose,
   onSaveSettings,
   onUpdateCategory,
 }) => {
-  const [tab, setTab] = useState<OptionsTab>('general');
+  const [tab, setTab] = useState<OptionsTab>(initialTab);
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [catList, setCatList] = useState<Category[]>(categories.map((c) => ({ ...c })));
   const [saving, setSaving] = useState(false);
-  const [copiedCurl, setCopiedCurl] = useState(false);
+  const [confirmDisableBridge, setConfirmDisableBridge] = useState(false);
   const [mediaTools, setMediaTools] = useState<MediaToolStatus | null>(null);
   const [updatingEngine, setUpdatingEngine] = useState(false);
 
@@ -87,14 +89,12 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
     }
   };
 
-  const samplePayload = `curl -X POST http://${bridgeStatus.address}/api/v1/downloads \\
-  -H "Content-Type: application/json" \\
-  -d '{"url":"https://example.com/file.zip","cookies":"","userAgent":"Chrome/130","startImmediately":true}'`;
-
-  const copySample = () => {
-    navigator.clipboard?.writeText(samplePayload);
-    setCopiedCurl(true);
-    setTimeout(() => setCopiedCurl(false), 1500);
+  const handleBridgeToggle = (nextChecked: boolean) => {
+    if (!nextChecked && form.bridgeEnabled) {
+      setConfirmDisableBridge(true);
+      return;
+    }
+    setForm((prev) => ({ ...prev, bridgeEnabled: nextChecked }));
   };
 
   return (
@@ -380,81 +380,62 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
 
           {tab === 'bridge' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-4">
+              {/* Main Bridge Toggle Card */}
+              <div className="flex items-center justify-between gap-4 rounded-xl border border-[#C1CCDF]/80 bg-[#F8FAFC] p-4">
                 <div>
                   <div className="flex items-center gap-2 font-bold text-[#094154]">
                     Localhost Browser Extension Bridge
                     <span
                       className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        bridgeStatus.running
+                        form.bridgeEnabled && bridgeStatus.running
                           ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-[#C5B095]/40 text-[#094154]'
+                          : 'bg-[#C5B095]/35 text-[#7A572C]'
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          bridgeStatus.running ? 'bg-emerald-500' : 'bg-[#C5B095]'
+                          form.bridgeEnabled && bridgeStatus.running ? 'bg-emerald-500' : 'bg-[#8C6839]'
                         }`}
                       />
-                      {bridgeStatus.running ? 'Listening' : 'Offline'}
+                      {form.bridgeEnabled && bridgeStatus.running ? 'Listening' : 'Disabled'}
                     </span>
                   </div>
-                  <p className="mt-1 text-[11px] text-[#094154]/65">
-                    Accepts URLs, session cookies, and User-Agent headers from Chrome/Firefox extensions over HTTP & WebSocket.
+                  <p className="mt-1 text-[11px] leading-relaxed text-[#094154]/65">
+                    Allows Chrome and Firefox extensions to send download links, video streams, and cookies directly to NGUN-X.
                   </p>
                 </div>
                 <input
                   type="checkbox"
                   checked={form.bridgeEnabled}
-                  onChange={(e) => setForm({ ...form, bridgeEnabled: e.target.checked })}
-                  className="h-4 w-4 accent-[#2BA1B9]"
+                  onChange={(e) => handleBridgeToggle(e.target.checked)}
+                  className="h-4 w-4 shrink-0 cursor-pointer accent-[#2BA1B9]"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#094154]">Bind Address</label>
-                  <input
-                    type="text"
-                    readOnly
-                    value="127.0.0.1"
-                    className="w-full rounded-xl border border-[#C1CCDF] bg-[#F8FAFC] px-3 py-2 text-xs text-[#094154]/75"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block font-semibold text-[#094154]">Port (restart to change)</label>
-                  <input
-                    type="number"
-                    min={1025}
-                    max={65535}
-                    value={form.bridgePort}
-                    onChange={(e) => setForm({ ...form, bridgePort: Number(e.target.value) })}
-                    className="w-full rounded-xl border border-[#C1CCDF] px-3 py-2 text-xs font-semibold text-[#094154] tabular-nums focus:border-[#2BA1B9] focus:outline-none"
-                  />
-                </div>
+              {/* Minimalist Info Banner */}
+              <div className="flex items-start gap-2.5 rounded-xl border border-[#2BA1B9]/30 bg-[#2BA1B9]/6 px-3.5 py-3">
+                <Info size={16} className="mt-0.5 shrink-0 text-[#2BA1B9]" />
+                <p className="text-[11.5px] leading-relaxed text-[#094154]/80">
+                  Chrome and Firefox extensions will automatically connect to NGUN-X whenever the bridge is enabled and the port matches.
+                </p>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#094154]">Extension Integration Example</span>
-                  <button
-                    type="button"
-                    onClick={copySample}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#2BA1B9] hover:bg-[#2BA1B9]/10"
-                  >
-                    {copiedCurl ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedCurl ? 'Copied' : 'Copy'}
-                  </button>
+              {/* Advanced Port Row */}
+              <div className="flex items-center justify-between rounded-xl border border-[#C1CCDF]/75 bg-white px-4 py-3">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#4D909D]">
+                    Advanced
+                  </div>
+                  <div className="mt-0.5 font-semibold text-[#094154]">Port (restart to change)</div>
                 </div>
-                <pre className="overflow-x-auto rounded-xl bg-[#094154] p-3 text-[11px] leading-relaxed text-[#C1CCDF]">
-                  {samplePayload}
-                </pre>
-                <p className="text-[11px] text-[#094154]/60">
-                  WebSocket stream available at{' '}
-                  <code className="rounded bg-[#C1CCDF]/45 px-1.5 py-0.5 text-[#094154]">
-                    ws://{bridgeStatus.address}/ws
-                  </code>
-                </p>
+                <input
+                  type="number"
+                  min={1025}
+                  max={65535}
+                  value={form.bridgePort}
+                  onChange={(e) => setForm({ ...form, bridgePort: Number(e.target.value) })}
+                  className="w-28 rounded-xl border border-[#C1CCDF] px-3 py-1.5 text-center text-xs font-semibold text-[#094154] tabular-nums focus:border-[#2BA1B9] focus:outline-none"
+                />
               </div>
             </div>
           )}
@@ -479,6 +460,58 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
             Save Options
           </button>
         </div>
+
+        {/* Disable Bridge Confirmation Dialog */}
+        {confirmDisableBridge && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#094154]/45 p-4 backdrop-blur-[1px]">
+            <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#C1CCDF] bg-white shadow-xl">
+              <div className="h-[3px] w-full bg-gradient-to-r from-[#C5B095] via-[#2BA1B9] to-[#094154]" />
+              <div className="p-5">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#C5B095]/25 text-[#8C6839]">
+                    <AlertTriangle size={18} />
+                  </span>
+                  <div>
+                    <h3 className="text-sm font-bold text-[#094154]">
+                      Disable Browser Extension Bridge?
+                    </h3>
+                    <ul className="mt-2.5 list-disc space-y-1.5 pl-4 text-[11.5px] leading-relaxed text-[#094154]/80">
+                      <li>
+                        Browser extensions (Chrome &amp; Firefox) will not be able to connect to NGUN-X or capture download links automatically.
+                      </li>
+                      <li>
+                        Files downloaded through your browser will fall back to the browser&apos;s built-in download manager.
+                      </li>
+                      <li>
+                        Manual downloads (pasting links directly in NGUN-X) will continue to work normally.
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDisableBridge(false);
+                      setForm((prev) => ({ ...prev, bridgeEnabled: false }));
+                    }}
+                    className="rounded-xl border border-[#C5B095] bg-[#C5B095]/15 px-3.5 py-2 text-xs font-semibold text-[#7A572C] transition-colors hover:bg-[#C5B095]/30"
+                  >
+                    Disable Bridge
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDisableBridge(false)}
+                    className="rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#094154]"
+                  >
+                    Keep Enabled
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   );
 };

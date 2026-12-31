@@ -2,11 +2,13 @@ package services
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -99,11 +101,12 @@ func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, vide
 }
 
 // ExtractYouTubeFast performs a low-latency YouTube metadata/format detection for UI popups.
-// It queries the InnerTube API first (parallel profiles, short timeout) and only falls back to
-// yt-dlp when InnerTube fails. Stream URLs returned here are for preview/selection only;
-// downloads are always re-resolved through yt-dlp (see DownloadEngineService.runTask).
+// It races the InnerTube API and the YouTube watch page HTML (ytInitialPlayerResponse) in parallel
+// so weak/flaky networks still detect all resolutions in ~1-3s, and only falls back to yt-dlp
+// when both fail. Stream URLs returned here are for preview/selection; downloads are resolved
+// through yt-dlp (see DownloadEngineService.AddDownload / runTask).
 func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
-	info, err := s.extractYouTubeInnerTube(ctx, rawURL, videoID, cookies)
+	info, err := s.extractYouTubeFastParallel(ctx, rawURL, videoID, cookies)
 	if err == nil && info != nil && len(info.Formats) > 0 {
 		return info, nil
 	}
@@ -112,13 +115,51 @@ func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, 
 	// (startup warms yt-dlp asynchronously via MediaToolService.EnsureYtDlpAsync).
 	if ytInfo, ytErr := s.extractViaYtDlpWithOptions(ctx, cleanWatchURL, cookies, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 		return ytInfo, nil
-	} else if err == nil {
+	} else if ytErr != nil && (err == nil || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")) {
 		err = ytErr
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w (tip: provide browser Cookies in Advanced Headers or install yt-dlp on PATH for full YouTube support)", err)
 	}
 	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
+}
+
+func (s *MediaExtractorService) extractYouTubeFastParallel(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	subCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+
+	type fastRes struct {
+		info *models.MediaInfo
+		err  error
+	}
+	ch := make(chan fastRes, 2)
+	go func() {
+		info, err := s.extractYouTubeInnerTube(subCtx, rawURL, videoID, cookies)
+		ch <- fastRes{info: info, err: err}
+	}()
+	go func() {
+		info, err := s.extractYouTubeWatchHTML(subCtx, rawURL, videoID, cookies)
+		ch <- fastRes{info: info, err: err}
+	}()
+
+	var lastErr error
+	for i := 0; i < 2; i++ {
+		select {
+		case <-subCtx.Done():
+			if lastErr == nil {
+				lastErr = subCtx.Err()
+			}
+			return nil, lastErr
+		case res := <-ch:
+			if res.err == nil && res.info != nil && len(res.info.Formats) > 0 {
+				return res.info, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+		}
+	}
+	return nil, lastErr
 }
 
 // ExtractYouTubeMode resolves YouTube streams.
@@ -198,7 +239,7 @@ func (s *MediaExtractorService) extractYouTubeInnerTube(ctx context.Context, raw
 		},
 	}
 
-	subCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	subCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	type ytResult struct {
@@ -330,6 +371,114 @@ func (s *MediaExtractorService) fetchInnerTube(
 		return nil, fmt.Errorf("YouTube video unavailable: %s", reason)
 	}
 
+	return buildYouTubeMediaInfoFromPlayerResponse(rawURL, videoID, userAgent, "youtube-innertube", false, &parsed)
+}
+
+// extractYouTubeWatchHTML fetches the YouTube watch page (same single HTTP GET the browser uses)
+// and parses embedded ytInitialPlayerResponse JSON for ultra-reliable resolution detection on slow
+// or bot-checked networks where InnerTube mobile clients fail or time out.
+func (s *MediaExtractorService) extractYouTubeWatchHTML(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	watchURL := "https://www.youtube.com/watch?v=" + videoID + "&hl=en"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, watchURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	req.Header.Set("User-Agent", desktopUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "gzip")
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("YouTube watch page HTTP %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			return nil, gzErr
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	rawHTML, err := io.ReadAll(io.LimitReader(reader, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	parsed, err := parseYTInitialPlayerResponse(string(rawHTML))
+	if err != nil {
+		return nil, err
+	}
+	if parsed.PlayabilityStatus.Status != "" && parsed.PlayabilityStatus.Status != "OK" {
+		reason := parsed.PlayabilityStatus.Reason
+		if reason == "" {
+			reason = parsed.PlayabilityStatus.Status
+		}
+		return nil, fmt.Errorf("YouTube video unavailable: %s", reason)
+	}
+
+	canonicalURL := "https://www.youtube.com/watch?v=" + videoID
+	return buildYouTubeMediaInfoFromPlayerResponse(canonicalURL, videoID, desktopUA, "youtube-html", true, parsed)
+}
+
+func parseYTInitialPlayerResponse(htmlText string) (*innerTubeResponse, error) {
+	markers := []string{
+		"var ytInitialPlayerResponse = ",
+		"window[\"ytInitialPlayerResponse\"] = ",
+		"ytInitialPlayerResponse = ",
+	}
+	startIdx := -1
+	for _, m := range markers {
+		if idx := strings.Index(htmlText, m); idx >= 0 {
+			startIdx = idx + len(m)
+			break
+		}
+	}
+	if startIdx < 0 {
+		return nil, fmt.Errorf("ytInitialPlayerResponse not found in watch HTML")
+	}
+	rest := strings.TrimLeft(htmlText[startIdx:], " \t\r\n")
+	if !strings.HasPrefix(rest, "{") {
+		return nil, fmt.Errorf("invalid ytInitialPlayerResponse JSON prefix")
+	}
+	var parsed innerTubeResponse
+	dec := json.NewDecoder(strings.NewReader(rest))
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("decode ytInitialPlayerResponse: %w", err)
+	}
+	return &parsed, nil
+}
+
+func buildYouTubeMediaInfoFromPlayerResponse(
+	rawURL, videoID, userAgent, extractor string,
+	allowPreviewPlaceholder bool,
+	parsed *innerTubeResponse,
+) (*models.MediaInfo, error) {
+	if parsed == nil {
+		return nil, fmt.Errorf("empty YouTube player response")
+	}
+	previewStreamURL := func(f innerTubeFormat) string {
+		if f.URL != "" {
+			return f.URL
+		}
+		if allowPreviewPlaceholder && f.Itag > 0 {
+			return fmt.Sprintf("https://www.youtube.com/watch?v=%s&itag=%d", videoID, f.Itag)
+		}
+		return ""
+	}
+
 	title := strings.TrimSpace(parsed.VideoDetails.Title)
 	if title == "" {
 		title = "youtube_" + videoID
@@ -347,7 +496,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 	var audioTracks []innerTubeFormat
 	for i := range parsed.StreamingData.AdaptiveFormats {
 		f := parsed.StreamingData.AdaptiveFormats[i]
-		if f.URL == "" {
+		if previewStreamURL(f) == "" {
 			continue
 		}
 		mimeLower := strings.ToLower(f.MimeType)
@@ -366,7 +515,8 @@ func (s *MediaExtractorService) fetchInnerTube(
 
 	// 1. Progressive combined streams (if returned by YouTube)
 	for _, f := range parsed.StreamingData.Formats {
-		if f.URL == "" {
+		u := previewStreamURL(f)
+		if u == "" {
 			continue
 		}
 		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
@@ -380,7 +530,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			Quality:       q,
 			Container:     "mp4",
 			VideoCodec:    extractCodec(f.MimeType),
-			URL:           f.URL,
+			URL:           u,
 			FileSize:      sz,
 			HasVideo:      true,
 			HasAudio:      true,
@@ -396,7 +546,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 	// Group by height so we pick the most compatible codec per resolution (prefer H.264 avc1)
 	byHeight := make(map[int]innerTubeFormat)
 	for _, f := range parsed.StreamingData.AdaptiveFormats {
-		if f.URL == "" || f.Height <= 0 {
+		if previewStreamURL(f) == "" || f.Height <= 0 {
 			continue
 		}
 		mimeLower := strings.ToLower(f.MimeType)
@@ -427,7 +577,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 	var audioURL string
 	var audioSize int64
 	if bestMP4Audio != nil {
-		audioURL = bestMP4Audio.URL
+		audioURL = previewStreamURL(*bestMP4Audio)
 		audioSize, _ = strconv.ParseInt(bestMP4Audio.ContentLength, 10, 64)
 	}
 
@@ -454,7 +604,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			Container:     "mp4",
 			VideoCodec:    codec,
 			AudioCodec:    "AAC",
-			URL:           f.URL,
+			URL:           previewStreamURL(f),
 			AudioURL:      audioURL,
 			FileSize:      sz,
 			AudioSize:     audioSize,
@@ -495,7 +645,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			Quality:       fmt.Sprintf("%d kbps", kbps),
 			Container:     ext,
 			AudioCodec:    codec,
-			URL:           a.URL,
+			URL:           previewStreamURL(a),
 			FileSize:      sz,
 			HasVideo:      false,
 			HasAudio:      true,
@@ -518,7 +668,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 		DurationSeconds: durSec,
 		ThumbnailURL:    thumb,
 		SourceURL:       rawURL,
-		Extractor:       "youtube-innertube",
+		Extractor:       extractor,
 		Formats:         formats,
 	}, nil
 }
@@ -742,7 +892,7 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 		defer cancel()
 
 		args := append([]string{}, extraArgs...)
-		args = append(args, "--socket-timeout", "10", "--extractor-retries", "1", "--dump-single-json", "--no-playlist", "--no-warnings")
+		args = append(args, "--socket-timeout", "20", "--extractor-retries", "2", "--dump-single-json", "--no-playlist", "--no-warnings")
 		if cookieFile != "" {
 			args = append(args, "--cookies", cookieFile)
 		}
@@ -781,38 +931,50 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 	}
 
 	_, isYTURL := s.IsYouTubeURL(rawURL)
+	ipFlag := probePreferredIPFlag(ctx, rawURL)
+	withIP := func(flag string, extra ...string) []string {
+		if flag == "" {
+			return extra
+		}
+		return append([]string{flag}, extra...)
+	}
 
-	// Attempt 1: For YouTube, tv_samsung returns full MP4+M4A Range-capable streams ~40% faster
-	// than yt-dlp's default multi-client sequence (avoids redundant visionos fetch).
+	// Attempt 1: Use detected working IP family (avoids 20-60s stalls when IPv4 or IPv6 is blackholed).
+	// For YouTube, tv_samsung returns full MP4+M4A Range-capable streams ~40% faster when accepted.
 	var out []byte
 	var err error
 	if isYTURL {
-		out, err = runOnce(25*time.Second, "--extractor-args", "youtube:player_client=tv_samsung")
+		out, err = runOnce(35*time.Second, withIP(ipFlag, "--extractor-args", "youtube:player_client=tv_samsung")...)
 	} else {
-		out, err = runOnce(35 * time.Second)
+		out, err = runOnce(40*time.Second, withIP(ipFlag)...)
 	}
 	if err != nil && ctx.Err() == nil {
 		lowerErr := strings.ToLower(err.Error())
 		if strings.Contains(lowerErr, "not a bot") || strings.Contains(lowerErr, "sign in") {
-			// IPv4 exit IP was bot-checked (common on shared VPN/WARP); retry over IPv6 cleanly.
+			// Current IP exit was bot-checked (common on shared VPN/WARP IPv4); try IPv6 cleanly.
+			altFlag := "-6"
+			if ipFlag == "-6" {
+				altFlag = "-4"
+			}
 			if isYTURL {
-				if out6, err6 := runOnce(20*time.Second, "-6", "--extractor-args", "youtube:player_client=tv_samsung"); err6 == nil {
-					out, err = out6, nil
+				if outAlt, errAlt := runOnce(30*time.Second, altFlag, "--extractor-args", "youtube:player_client=tv_samsung"); errAlt == nil {
+					out, err = outAlt, nil
 				} else if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 			}
 			if err != nil {
-				if out6, err6 := runOnce(25*time.Second, "-6"); err6 == nil {
-					out, err = out6, nil
+				if outAlt, errAlt := runOnce(35*time.Second, altFlag); errAlt == nil {
+					out, err = outAlt, nil
 				} else if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 			}
 		} else {
-			// For YouTube, first fall back to yt-dlp default clients if tv_samsung failed.
+			// For YouTube, fall back to yt-dlp default clients on the same working IP family
+			// (handles videos where tv_samsung returns "The page needs to be reloaded").
 			if isYTURL {
-				if outDef, errDef := runOnce(30 * time.Second); errDef == nil {
+				if outDef, errDef := runOnce(35*time.Second, withIP(ipFlag)...); errDef == nil {
 					out, err = outDef, nil
 				} else if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -821,13 +983,17 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 				}
 			}
 			if err != nil {
-				// Fallback to -4 for ISPs where IPv6 stalls or is unroutable.
-				if out4, err4 := runOnce(30*time.Second, "-4"); err4 == nil {
-					out, err = out4, nil
+				// Last fallback: try the alternate IP family in case routing changed mid-request.
+				altFlag := "-4"
+				if ipFlag == "-4" {
+					altFlag = "-6"
+				}
+				if outAlt, errAlt := runOnce(30*time.Second, altFlag); errAlt == nil {
+					out, err = outAlt, nil
 				} else if ctx.Err() != nil {
 					return nil, ctx.Err()
-				} else if strings.Contains(strings.ToLower(err4.Error()), "not a bot") {
-					if out6, err6 := runOnce(20*time.Second, "-6"); err6 == nil {
+				} else if strings.Contains(strings.ToLower(errAlt.Error()), "not a bot") && altFlag == "-4" {
+					if out6, err6 := runOnce(30*time.Second, "-6"); err6 == nil {
 						out, err = out6, nil
 					}
 				}
@@ -1569,4 +1735,73 @@ func conciseYtDlpError(stderrText string) string {
 		msg = msg[:217] + "..."
 	}
 	return msg
+}
+
+// probePreferredIPFlag performs a fast (~1.5s max) parallel TCP dial race on IPv4 vs IPv6
+// so yt-dlp immediately uses whichever address family is routable on the user's current network.
+func probePreferredIPFlag(ctx context.Context, rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "http") {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	raceCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+	defer cancel()
+
+	type dialRes struct {
+		family string
+		ok     bool
+	}
+	ch := make(chan dialRes, 2)
+	for _, fam := range []string{"tcp4", "tcp6"} {
+		go func(network string) {
+			d := net.Dialer{Timeout: 2800 * time.Millisecond}
+			conn, dErr := d.DialContext(raceCtx, network, addr)
+			if dErr == nil && conn != nil {
+				_ = conn.Close()
+				ch <- dialRes{family: network, ok: true}
+				return
+			}
+			ch <- dialRes{family: network, ok: false}
+		}(fam)
+	}
+
+	var ok4, ok6 bool
+	var firstWin string
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-ch:
+			if r.ok {
+				if r.family == "tcp4" {
+					ok4 = true
+				} else {
+					ok6 = true
+				}
+				if firstWin == "" {
+					firstWin = r.family
+				}
+			}
+		case <-raceCtx.Done():
+		}
+	}
+	if ok6 && !ok4 {
+		return "-6"
+	}
+	if ok4 && !ok6 {
+		return "-4"
+	}
+	return ""
 }

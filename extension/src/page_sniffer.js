@@ -7,6 +7,66 @@
   const captured = [];
   const seenUrls = new Set();
   const SKIP_EXT_RE = /\.(?:ts|m4s|mp4|m4v|webm|mkv|mp3|m4a|png|jpe?g|gif|webp|svg|woff2?|css|js|vtt|srt)(?:$|[?#])/i;
+  const IS_YT_HOST = /(^|\.)youtube\.com$/i.test(location.hostname);
+  let latestYtPayload = null;
+
+  function emitYouTubePlayerData(raw) {
+    if (!IS_YT_HOST || !raw || typeof raw !== 'object') return;
+    const vd = raw.videoDetails;
+    const sd = raw.streamingData;
+    if (!vd?.videoId || !sd) return;
+    const mapFmt = (f) => ({
+      itag: Number(f.itag) || 0,
+      mimeType: String(f.mimeType || ''),
+      width: Number(f.width) || 0,
+      height: Number(f.height) || 0,
+      fps: Number(f.fps) || 0,
+      bitrate: Number(f.bitrate) || 0,
+      contentLength: String(f.contentLength || ''),
+      qualityLabel: String(f.qualityLabel || ''),
+      audioQuality: String(f.audioQuality || ''),
+      url: typeof f.url === 'string' ? f.url : '',
+    });
+    const formats = Array.isArray(sd.formats) ? sd.formats.map(mapFmt) : [];
+    const adaptiveFormats = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats.map(mapFmt) : [];
+    if (formats.length === 0 && adaptiveFormats.length === 0) return;
+
+    const payload = {
+      type: 'NGUNX_YT_PLAYER_DATA',
+      data: {
+        videoId: String(vd.videoId),
+        title: String(vd.title || ''),
+        author: String(vd.author || ''),
+        lengthSeconds: Number(vd.lengthSeconds) || 0,
+        formats,
+        adaptiveFormats,
+      },
+    };
+    latestYtPayload = payload;
+    window.postMessage(payload, '*');
+  }
+
+  function scanWindowYtPlayer() {
+    if (!IS_YT_HOST) return;
+    try {
+      if (window.ytInitialPlayerResponse) {
+        emitYouTubePlayerData(window.ytInitialPlayerResponse);
+      }
+      const mp = document.getElementById('movie_player');
+      if (mp && typeof mp.getPlayerResponse === 'function') {
+        const pr = mp.getPlayerResponse();
+        if (pr) emitYouTubePlayerData(pr);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (IS_YT_HOST) {
+    window.addEventListener('DOMContentLoaded', scanWindowYtPlayer, { once: true });
+    window.addEventListener('yt-navigate-finish', () => setTimeout(scanWindowYtPlayer, 200));
+    setTimeout(scanWindowYtPlayer, 600);
+  }
 
   function emitM3U8(url, text) {
     if (!url || !text) return;
@@ -34,6 +94,10 @@
       for (const item of captured) {
         window.postMessage(item, '*');
       }
+      if (latestYtPayload) {
+        window.postMessage(latestYtPayload, '*');
+      }
+      scanWindowYtPlayer();
     }
   });
 
@@ -44,6 +108,13 @@
       const reqUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
       return origFetch.apply(this, args).then((res) => {
         try {
+          if (res && res.ok && reqUrl && IS_YT_HOST && reqUrl.includes('/youtubei/v1/player')) {
+            res
+              .clone()
+              .json()
+              .then((j) => emitYouTubePlayerData(j))
+              .catch(() => {});
+          }
           if (res && res.ok && reqUrl && !SKIP_EXT_RE.test(reqUrl)) {
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             const cl = parseInt(res.headers.get('content-length') || '0', 10);

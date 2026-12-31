@@ -177,19 +177,25 @@ func (w *ChunkWorkerService) Execute(ctx context.Context, p ChunkWorkParams) err
 	}
 
 	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	transientExtra := 0
+	for attempt := 0; attempt <= maxRetries+transientExtra; attempt++ {
 		if ctx.Err() != nil {
 			chunk.SetState(models.ChunkPaused, "Paused")
 			return ctx.Err()
 		}
 
 		if attempt > 0 {
-			chunk.SetState(models.ChunkConnecting, fmt.Sprintf("Retrying (%d/%d)...", attempt, maxRetries))
+			totalTry := maxRetries + transientExtra
+			chunk.SetState(models.ChunkConnecting, fmt.Sprintf("Retrying (%d/%d)...", attempt, totalTry))
+			backoff := retryDelay * time.Duration(attempt)
+			if backoff > 8*time.Second {
+				backoff = 8 * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				chunk.SetState(models.ChunkPaused, "Paused")
 				return ctx.Err()
-			case <-time.After(retryDelay * time.Duration(attempt)):
+			case <-time.After(backoff):
 			}
 		}
 
@@ -213,6 +219,14 @@ func (w *ChunkWorkerService) Execute(ctx context.Context, p ChunkWorkParams) err
 		if isYouTubeAuthExpiredErr(p.URL, err) {
 			chunk.SetState(models.ChunkConnecting, "Refreshing YouTube link...")
 			return err
+		}
+
+		// Grant up to 3 extra retries for transient TLS/network timeouts on flaky connections
+		errLower := strings.ToLower(err.Error())
+		if transientExtra < 3 && (strings.Contains(errLower, "tls handshake timeout") ||
+			strings.Contains(errLower, "i/o timeout") ||
+			strings.Contains(errLower, "connection reset")) {
+			transientExtra++
 		}
 
 		lastErr = err

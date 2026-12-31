@@ -298,3 +298,35 @@ func TestWriteNetscapeCookiesFileAndConciseError(t *testing.T) {
 		t.Errorf("conciseYtDlpError = %q, want %q", gotErr, wantErr)
 	}
 }
+
+func TestParseYTInitialPlayerResponseFromWatchHTML(t *testing.T) {
+	sampleHTML := `<!doctype html><html><body><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"FN42T38Ok4k","title":"Chainsaw Man Teaser","lengthSeconds":"90","author":"MAPPA"},"streamingData":{"adaptiveFormats":[{"itag":137,"mimeType":"video/mp4; codecs=\"avc1.640028\"","bitrate":4000000,"width":1920,"height":1080,"contentLength":"45000000","qualityLabel":"1080p","fps":30},{"itag":136,"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","bitrate":2000000,"width":1280,"height":720,"contentLength":"22000000","qualityLabel":"720p","fps":30},{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":129000,"contentLength":"1500000"}]}};var ytInitialData = {};</script></body></html>`
+
+	parsed, err := parseYTInitialPlayerResponse(sampleHTML)
+	if err != nil {
+		t.Fatalf("parseYTInitialPlayerResponse failed: %v", err)
+	}
+	info, err := buildYouTubeMediaInfoFromPlayerResponse(
+		"https://www.youtube.com/watch?v=FN42T38Ok4k",
+		"FN42T38Ok4k",
+		"Mozilla/5.0",
+		"youtube-html",
+		true,
+		parsed,
+	)
+	if err != nil {
+		t.Fatalf("buildYouTubeMediaInfoFromPlayerResponse failed: %v", err)
+	}
+	if info.Extractor != "youtube-html" || info.Title != "Chainsaw Man Teaser" {
+		t.Fatalf("unexpected info header: %+v", info)
+	}
+	if len(info.Formats) != 3 {
+		t.Fatalf("expected 3 formats (1080p, 720p, audio-140), got %d", len(info.Formats))
+	}
+	if info.Formats[0].ID != "mp4-137" || info.Formats[0].FileSize != 45000000 || info.Formats[0].AudioSize != 1500000 {
+		t.Errorf("unexpected top format: %+v", info.Formats[0])
+	}
+	if info.Formats[2].ID != "audio-140" || info.Formats[2].URL == "" {
+		t.Errorf("expected audio preview placeholder URL, got %+v", info.Formats[2])
+	}
+}

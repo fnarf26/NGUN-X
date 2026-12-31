@@ -282,6 +282,11 @@ export const OptionsModal: React.FC<OptionsModalProps> = ({
                       action: mediaTools?.ytDlpReady ? t('options.engineUpdateBtn') : t('options.engineInstallBtn'),
                     })}
                   </p>
+                  {mediaTools?.lastError && !updatingEngine && !mediaTools?.ytDlpDownloading && (
+                    <p className="mt-1 truncate text-[10.5px] font-semibold text-rose-600" title={mediaTools.lastError}>
+                      {mediaTools.lastError}
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"

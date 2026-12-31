@@ -75,7 +75,7 @@ func (c *DownloadController) GetProgressSnapshot(id string) (*models.ProgressSna
 
 // ProbeURL inspects a remote URL via HEAD / Range probe or video page extractor before adding a download.
 func (c *DownloadController) ProbeURL(rawURL, cookies, userAgent, referer string) (*models.ProbeResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
 	return c.engine.ProbeURL(ctx, rawURL, nil, cookies, userAgent, referer)
 }

@@ -111,8 +111,8 @@ func NewDownloadEngineService(
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		DisableCompression:    true,
 	}
 
@@ -123,7 +123,7 @@ func NewDownloadEngineService(
 
 	probeClient := &http.Client{
 		Transport: transport,
-		Timeout:   20 * time.Second,
+		Timeout:   35 * time.Second,
 	}
 
 	worker := NewChunkWorkerService(httpClient, speedLimiter)

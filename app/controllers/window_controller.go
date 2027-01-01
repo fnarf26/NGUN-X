@@ -7,20 +7,32 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"ngun-x/app/services"
 )
 
 // WindowController spawns and tracks independent native OS child windows
 // (Options, Scheduler, Add URL, Download Progress, Delete Confirm, About)
-// and blocks closing the main window while any child OS window remains open.
+// and blocks closing the main window while modal config/action windows remain open.
 type WindowController struct {
-	mu              sync.RWMutex
-	openWindowCount int
-	forceQuit       bool
-	bridgeAddrFn    func() string
-	children        map[string]*exec.Cmd
-	events          *services.EventBus
+	mu                   sync.RWMutex
+	openWindowCount      int
+	forceQuit            bool
+	mainHidden           bool
+	bridgeAddrFn         func() string
+	activeDownloadsFn    func() int
+	onIdleAfterMainClose func()
+	children             map[string]*exec.Cmd
+	events               *services.EventBus
+}
+
+// isDownloadLifecycleWindowKey returns true for download flow windows whose presence
+// must NOT block closing the main window (progress, download-info/start, complete).
+func isDownloadLifecycleWindowKey(key string) bool {
+	return key == "progress" || strings.HasPrefix(key, "progress:") ||
+		key == "download-info" || strings.HasPrefix(key, "download-info:") ||
+		key == "complete" || strings.HasPrefix(key, "complete:")
 }
 
 // NewWindowController constructs a WindowController.
@@ -94,9 +106,26 @@ func (c *WindowController) OpenChildWindow(mode, param string) error {
 		c.mu.Lock()
 		delete(c.children, key)
 		rem := len(c.children) + c.openWindowCount
+		shouldCheckIdle := c.mainHidden && len(c.children) == 0 && c.openWindowCount == 0
+		onIdle := c.onIdleAfterMainClose
+		activeFn := c.activeDownloadsFn
 		c.mu.Unlock()
 		if c.events != nil {
 			c.events.Emit("window:count", map[string]int{"openCount": rem})
+		}
+		if shouldCheckIdle && onIdle != nil {
+			// Grace period so finishing a download in progress can spawn its "complete" window before exiting.
+			time.Sleep(800 * time.Millisecond)
+			c.mu.RLock()
+			stillHiddenEmpty := c.mainHidden && len(c.children) == 0 && c.openWindowCount == 0 && !c.forceQuit
+			c.mu.RUnlock()
+			active := 0
+			if activeFn != nil {
+				active = activeFn()
+			}
+			if stillHiddenEmpty && active == 0 {
+				onIdle()
+			}
 		}
 	}()
 
@@ -168,11 +197,48 @@ func (c *WindowController) GetOpenWindowCount() int {
 	return len(c.children) + c.openWindowCount
 }
 
+// TrackChildKeyForTest exposes key insertion only for internal tests.
+func (c *WindowController) TrackChildKeyForTest(key string) {
+	c.mu.Lock()
+	c.children[key] = nil
+	c.mu.Unlock()
+}
+
+// UntrackChildKeyForTest removes a test child key.
+func (c *WindowController) UntrackChildKeyForTest(key string) {
+	c.mu.Lock()
+	delete(c.children, key)
+	c.mu.Unlock()
+}
+
 // SetForceQuit bypasses the close guard for explicit programmatic shutdowns.
 func (c *WindowController) SetForceQuit(force bool) {
 	c.mu.Lock()
 	c.forceQuit = force
 	c.mu.Unlock()
+}
+
+// SetMainHidden records whether the user closed/hid the main window while download windows stay open.
+func (c *WindowController) SetMainHidden(hidden bool) {
+	c.mu.Lock()
+	c.mainHidden = hidden
+	c.mu.Unlock()
+}
+
+// SetIdleAfterMainCloseHooks configures the active-download check and shutdown callback when
+// the main window was closed while download windows were open and all those windows later close.
+func (c *WindowController) SetIdleAfterMainCloseHooks(activeFn func() int, onIdle func()) {
+	c.mu.Lock()
+	c.activeDownloadsFn = activeFn
+	c.onIdleAfterMainClose = onIdle
+	c.mu.Unlock()
+}
+
+// HasAnyChildren returns true when any tracked child OS window is currently open.
+func (c *WindowController) HasAnyChildren() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.children) > 0
 }
 
 // CloseAllChildren terminates any remaining child OS windows during forced shutdown.
@@ -193,20 +259,26 @@ func (c *WindowController) CloseAllChildren() {
 }
 
 // CanCloseMainWindow checks whether closing the main window is permitted.
-// Returns false and brings open child OS windows to attention when any remain open.
+// Download process windows ("progress", "download-info", "complete") never block closing
+// the main window; other modal child windows ("options", "scheduler", "add-url", etc.) still block it.
 func (c *WindowController) CanCloseMainWindow() bool {
 	c.mu.RLock()
 	force := c.forceQuit
-	cnt := len(c.children) + c.openWindowCount
+	blockingCnt := c.openWindowCount
+	for key := range c.children {
+		if !isDownloadLifecycleWindowKey(key) {
+			blockingCnt++
+		}
+	}
 	c.mu.RUnlock()
 
-	if force || cnt == 0 {
+	if force || blockingCnt == 0 {
 		return true
 	}
 
 	if c.events != nil {
 		c.events.Emit("window:close-blocked", map[string]int{
-			"openCount": cnt,
+			"openCount": blockingCnt,
 		})
 	}
 	return false

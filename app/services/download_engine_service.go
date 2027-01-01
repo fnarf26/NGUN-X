@@ -33,6 +33,14 @@ type ytPreviewRef struct {
 	videoID   string
 	formatID  string
 	quality   string
+	fromYtDlp bool
+	expiresAt time.Time
+}
+
+type ytResolvedEntry struct {
+	info      *models.MediaInfo
+	err       error
+	done      chan struct{}
 	expiresAt time.Time
 }
 
@@ -67,10 +75,14 @@ type DownloadEngineService struct {
 
 	mu             sync.RWMutex
 	active         map[string]*activeTask
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
 	probeCacheMu   sync.RWMutex
 	probeCache     map[string]cachedProbe
 	ytPreviewMu    sync.RWMutex
 	ytPreviewMap   map[string]ytPreviewRef
+	ytResolvedMu   sync.Mutex
+	ytResolvedMap  map[string]*ytResolvedEntry
 	hlsManifestMu  sync.RWMutex
 	hlsManifests   map[string]string
 	onTaskFinished func(downloadID, queueName string)
@@ -99,8 +111,8 @@ func NewDownloadEngineService(
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
 		DisableCompression:    true,
 	}
 
@@ -111,13 +123,14 @@ func NewDownloadEngineService(
 
 	probeClient := &http.Client{
 		Transport: transport,
-		Timeout:   20 * time.Second,
+		Timeout:   35 * time.Second,
 	}
 
 	worker := NewChunkWorkerService(httpClient, speedLimiter)
 	mediaTools := NewMediaToolService(appCfg.DataDir, events)
 	mp4Muxer := NewMP4MuxerService(mediaTools)
 	mediaExtractor := NewMediaExtractorService(probeClient, mp4Muxer, mediaTools)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	return &DownloadEngineService{
 		appCfg:         appCfg,
@@ -136,8 +149,11 @@ func NewDownloadEngineService(
 		httpClient:     httpClient,
 		probeClient:    probeClient,
 		active:         make(map[string]*activeTask),
+		bgCtx:          bgCtx,
+		bgCancel:       bgCancel,
 		probeCache:     make(map[string]cachedProbe),
 		ytPreviewMap:   make(map[string]ytPreviewRef),
+		ytResolvedMap:  make(map[string]*ytResolvedEntry),
 		hlsManifests:   make(map[string]string),
 	}
 }
@@ -208,6 +224,13 @@ func (e *DownloadEngineService) ProbeURL(
 			Media:         info,
 		}
 		e.recordYouTubePreview(videoID, rawURL, info)
+		if info.Extractor == "ytdlp" {
+			e.cacheYouTubeResolved(videoID, info)
+		} else {
+			// Pre-warm yt-dlp in the background while the user views the page/popup so
+			// clicking Start Download begins transferring immediately without waiting 10-20s.
+			e.PrewarmYouTube(rawURL, videoID, cookies)
+		}
 		e.probeCacheMu.Lock()
 		e.probeCache[rawURL] = cachedProbe{result: out, expiresAt: time.Now().Add(2 * time.Minute)}
 		e.probeCacheMu.Unlock()
@@ -419,13 +442,30 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 	// Probe popups only return fast InnerTube preview URLs, which must never be persisted.
 	youtubeSourceURL := ""
 	youtubeVideoID := ""
+	ytFromYtDlp := strings.HasPrefix(strings.TrimSpace(req.PreferredFormatID), "ytdlp-")
 	if id, ok := e.mediaExtractor.IsYouTubeURL(req.SourceURL); ok && id != "" {
 		youtubeSourceURL, youtubeVideoID = req.SourceURL, id
+		if !ytFromYtDlp && strings.Contains(strings.ToLower(req.URL), "googlevideo.com") {
+			if ref, found := e.lookupYouTubePreview(req.URL); found && ref.fromYtDlp {
+				ytFromYtDlp = true
+			}
+		}
 	} else if id, ok := e.mediaExtractor.IsYouTubeURL(req.URL); ok && id != "" {
 		youtubeSourceURL, youtubeVideoID = req.URL, id
 	} else if strings.Contains(strings.ToLower(req.URL), "googlevideo.com") {
 		if id, ok := e.mediaExtractor.IsYouTubeURL(req.Referer); ok && id != "" {
 			youtubeSourceURL, youtubeVideoID = req.Referer, id
+			if ref, found := e.lookupYouTubePreview(req.URL); found {
+				if req.PreferredFormatID == "" {
+					req.PreferredFormatID = ref.formatID
+				}
+				if req.PreferredQuality == "" {
+					req.PreferredQuality = ref.quality
+				}
+				if ref.fromYtDlp {
+					ytFromYtDlp = true
+				}
+			}
 		} else if ref, found := e.lookupYouTubePreview(req.URL); found {
 			youtubeSourceURL, youtubeVideoID = ref.sourceURL, ref.videoID
 			if req.PreferredFormatID == "" {
@@ -434,6 +474,9 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 			if req.PreferredQuality == "" {
 				req.PreferredQuality = ref.quality
 			}
+			if ref.fromYtDlp {
+				ytFromYtDlp = true
+			}
 		}
 	}
 	if req.URL == "" && req.SourceURL != "" {
@@ -441,40 +484,83 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		finalURL = req.SourceURL
 	}
 	isYTResolved := false
+	deferredYT := false
+	ytOriginalURL := ""
 	if youtubeVideoID != "" {
-		resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 90*time.Second)
-		info, ytErr := e.mediaExtractor.ExtractYouTube(resolveCtx, youtubeSourceURL, youtubeVideoID, req.Cookies)
-		cancelResolve()
-		if ytErr != nil {
-			return nil, fmt.Errorf("resolve YouTube stream: %w", ytErr)
-		}
-		matched := pickRequestedYouTubeFormat(info, req.PreferredFormatID, req.PreferredQuality, req.URL)
-		if matched == nil || matched.URL == "" {
-			return nil, fmt.Errorf("no matching YouTube format found for %s", youtubeVideoID)
-		}
 		canonicalWatchURL := "https://www.youtube.com/watch?v=" + youtubeVideoID
-		req.URL = canonicalWatchURL
-		finalURL = matched.URL
-		audioURL = matched.AudioURL
-		audioSize = matched.AudioSize
-		totalSize = matched.FileSize
-		resumeCapable = true
-		if matched.UserAgent != "" {
-			ua = matched.UserAgent
+		ytOriginalURL = req.URL
+		if cachedInfo := e.getCachedYouTubeResolved(youtubeVideoID); cachedInfo != nil {
+			if matched := pickRequestedYouTubeFormat(cachedInfo, req.PreferredFormatID, req.PreferredQuality, ytOriginalURL); matched != nil && matched.URL != "" {
+				req.URL = canonicalWatchURL
+				finalURL = matched.URL
+				audioURL = matched.AudioURL
+				audioSize = matched.AudioSize
+				if matched.FileSize > 0 {
+					totalSize = matched.FileSize
+				}
+				resumeCapable = true
+				if matched.UserAgent != "" {
+					ua = matched.UserAgent
+				}
+				referer = canonicalWatchURL
+				if fileName == "" {
+					fileName = matched.SuggestedName
+				}
+				if strings.TrimSpace(req.Category) == "" && matched.Category != "" {
+					req.Category = matched.Category
+				}
+				isYTResolved = true
+			}
 		}
-		referer = canonicalWatchURL
-		if fileName == "" {
-			fileName = matched.SuggestedName
+		if !isYTResolved && ytFromYtDlp && strings.Contains(strings.ToLower(req.URL), "googlevideo.com") {
+			// Already resolved via yt-dlp during ProbeURL; download directly without re-running yt-dlp.
+			req.URL = canonicalWatchURL
+			finalURL = ytOriginalURL
+			referer = canonicalWatchURL
+			resumeCapable = true
+			isYTResolved = true
+		} else if !isYTResolved && fileName != "" {
+			// When filename is already known (e.g. from Download File Info modal or popup probe),
+			// defer yt-dlp resolution into runTask so clicking Start Download closes the modal
+			// and opens the progress window immediately instead of freezing the UI for 15-30s.
+			deferredYT = true
+			req.URL = canonicalWatchURL
+			referer = canonicalWatchURL
+			resumeCapable = true
+		} else if !isYTResolved {
+			resolveCtx, cancelResolve := context.WithTimeout(context.Background(), 90*time.Second)
+			info, ytErr := e.resolveYouTubeCached(resolveCtx, youtubeSourceURL, youtubeVideoID, req.Cookies, false)
+			cancelResolve()
+			if ytErr != nil {
+				return nil, fmt.Errorf("resolve YouTube stream: %w", ytErr)
+			}
+			matched := pickRequestedYouTubeFormat(info, req.PreferredFormatID, req.PreferredQuality, req.URL)
+			if matched == nil || matched.URL == "" {
+				return nil, fmt.Errorf("no matching YouTube format found for %s", youtubeVideoID)
+			}
+			req.URL = canonicalWatchURL
+			finalURL = matched.URL
+			audioURL = matched.AudioURL
+			audioSize = matched.AudioSize
+			totalSize = matched.FileSize
+			resumeCapable = true
+			if matched.UserAgent != "" {
+				ua = matched.UserAgent
+			}
+			referer = canonicalWatchURL
+			if fileName == "" {
+				fileName = matched.SuggestedName
+			}
+			if strings.TrimSpace(req.Category) == "" && matched.Category != "" {
+				req.Category = matched.Category
+			}
+			isYTResolved = true
 		}
-		if strings.TrimSpace(req.Category) == "" && matched.Category != "" {
-			req.Category = matched.Category
-		}
-		isYTResolved = true
 	}
 
 	// Skip redundant synchronous HEAD/Range probe when caller already provides pre-probed stream metadata
 	isHLSReq := req.IsHLS || req.HLSManifest != "" || IsHLSURL(req.URL)
-	needsSyncProbe := !isYTResolved && ((!req.OpenWindow && !isHLSReq && totalSize <= 0) || fileName == "" || isKnownVideoPlatform(req.URL))
+	needsSyncProbe := !isYTResolved && !deferredYT && ((!req.OpenWindow && !isHLSReq && totalSize <= 0) || fileName == "" || isKnownVideoPlatform(req.URL))
 	if needsSyncProbe {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		probe, probeErr := e.ProbeURL(ctx, req.URL, req.Headers, req.Cookies, ua, req.Referer)
@@ -569,9 +655,9 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 		compAction = *req.CompletionAction
 	}
 
-	headersCopy := make(map[string]string, len(req.Headers)+1)
+	headersCopy := make(map[string]string, len(req.Headers)+5)
 	for k, v := range req.Headers {
-		if isYTResolved {
+		if isYTResolved || deferredYT {
 			lk := strings.ToLower(k)
 			if strings.HasPrefix(lk, "x-browser-") || strings.HasPrefix(lk, "x-sec-") ||
 				lk == "origin" || lk == "referer" || lk == "cookie" {
@@ -579,6 +665,18 @@ func (e *DownloadEngineService) AddDownload(req models.AddDownloadRequest) (*mod
 			}
 		}
 		headersCopy[k] = v
+	}
+	if deferredYT {
+		headersCopy["X-NGUNX-YT-PENDING"] = "1"
+		if req.PreferredFormatID != "" {
+			headersCopy["X-NGUNX-YT-FMT"] = req.PreferredFormatID
+		}
+		if req.PreferredQuality != "" {
+			headersCopy["X-NGUNX-YT-QUALITY"] = req.PreferredQuality
+		}
+		if ytOriginalURL != "" && !strings.EqualFold(ytOriginalURL, req.URL) {
+			headersCopy["X-NGUNX-YT-PREVIEW"] = ytOriginalURL
+		}
 	}
 	if isHLSReq {
 		headersCopy["X-NGUNX-HLS"] = "1"
@@ -704,6 +802,16 @@ func pickRequestedYouTubeFormat(info *models.MediaInfo, preferredID, preferredQu
 				return f
 			}
 		}
+		// Handle 720p60 <-> 720p or 1080p60 <-> 1080p base height matches cleanly
+		baseQ := strings.SplitN(strings.ToLower(pq), "p", 2)[0] + "p"
+		if len(baseQ) > 1 {
+			for i := range info.Formats {
+				f := &info.Formats[i]
+				if f.HasVideo && f.HasAudio && strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.Quality)), baseQ) {
+					return f
+				}
+			}
+		}
 		for i := range info.Formats {
 			f := &info.Formats[i]
 			if f.HasVideo && strings.EqualFold(strings.TrimSpace(f.Quality), pq) {
@@ -715,7 +823,7 @@ func pickRequestedYouTubeFormat(info *models.MediaInfo, preferredID, preferredQu
 }
 
 // itagHintFromFormatID extracts the YouTube itag from popup/format IDs such as
-// "mp4-136", "prog-18", "audio-140", "ytdlp-mp4-136", "ytdlp-18", "ytdlp-audio-140".
+// "mp4-136", "vp9-247", "prog-18", "audio-140", "ytdlp-mp4-136", "ytdlp-vp9-247", "ytdlp-18", "ytdlp-audio-140".
 func itagHintFromFormatID(id string) (itag string, audioOnly bool, videoOnly bool) {
 	id = strings.ToLower(strings.TrimSpace(id))
 	if id == "" {
@@ -726,7 +834,7 @@ func itagHintFromFormatID(id string) (itag string, audioOnly bool, videoOnly boo
 		id = strings.TrimPrefix(id, "ytdlp-audio-")
 		id = strings.TrimPrefix(id, "audio-")
 	} else {
-		for _, p := range []string{"ytdlp-mp4-", "ytdlp-", "mp4-", "prog-", "yt-"} {
+		for _, p := range []string{"ytdlp-vp9-", "ytdlp-mp4-", "ytdlp-av1-", "ytdlp-", "vp9-", "mp4-", "av1-", "prog-", "yt-"} {
 			if strings.HasPrefix(id, p) {
 				id = strings.TrimPrefix(id, p)
 				break
@@ -827,6 +935,65 @@ func (e *DownloadEngineService) runTask(ctx context.Context, task *activeTask) {
 	if IsHLSURL(dl.URL) || dl.Headers["X-NGUNX-HLS"] == "1" {
 		e.runHLSDownload(ctx, task, dl.URL)
 		return
+	}
+
+	// Resolve deferred YouTube downloads via yt-dlp in the background worker so clicking
+	// Start Download / Download Later returns immediately without blocking the modal UI.
+	if dl.Headers["X-NGUNX-YT-PENDING"] == "1" {
+		if ytID, ok := e.mediaExtractor.IsYouTubeURL(dl.URL); ok && ytID != "" {
+			dl.Status = models.StatusConnecting
+			dl.StatusText = "Resolving YouTube stream..."
+			_ = e.downloadRepo.Update(dl)
+			e.emitProgressSnapshot(dl, nil)
+
+			resolveCtx, cancelResolve := context.WithTimeout(ctx, 75*time.Second)
+			info, ytErr := e.resolveYouTubeCached(resolveCtx, dl.URL, ytID, dl.Cookies, false)
+			cancelResolve()
+
+			if ctx.Err() != nil {
+				dl.Status = models.StatusPaused
+				dl.StatusText = "Paused"
+				dl.TransferRate = 0
+				dl.TimeLeftSec = -1
+				_ = e.downloadRepo.Update(dl)
+				e.emitProgressSnapshot(dl, nil)
+				e.events.Emit("download:updated", dl)
+				return
+			}
+			if ytErr != nil {
+				e.failTask(dl, fmt.Errorf("resolve YouTube stream: %w", ytErr))
+				return
+			}
+
+			fmtID := dl.Headers["X-NGUNX-YT-FMT"]
+			quality := dl.Headers["X-NGUNX-YT-QUALITY"]
+			previewURL := dl.Headers["X-NGUNX-YT-PREVIEW"]
+			matched := pickRequestedYouTubeFormat(info, fmtID, quality, previewURL)
+			if matched == nil || matched.URL == "" {
+				e.failTask(dl, fmt.Errorf("no matching YouTube format found for %s", ytID))
+				return
+			}
+
+			dl.FinalURL = matched.URL
+			dl.AudioURL = matched.AudioURL
+			dl.AudioSize = matched.AudioSize
+			if matched.FileSize > 0 {
+				dl.TotalSize = matched.FileSize
+			}
+			dl.ResumeCapable = true
+			if matched.UserAgent != "" {
+				dl.UserAgent = matched.UserAgent
+			}
+			dl.Referer = dl.URL
+			delete(dl.Headers, "X-NGUNX-YT-PENDING")
+			delete(dl.Headers, "X-NGUNX-YT-FMT")
+			delete(dl.Headers, "X-NGUNX-YT-QUALITY")
+			delete(dl.Headers, "X-NGUNX-YT-PREVIEW")
+			dl.StatusText = "Connecting..."
+			_ = e.downloadRepo.Update(dl)
+			e.emitProgressSnapshot(dl, nil)
+			e.events.Emit("download:updated", dl)
+		}
 	}
 
 	// Step 1: Probe if we don't yet know file size or resume capability
@@ -1981,7 +2148,165 @@ func (e *DownloadEngineService) TotalTransferRate() int64 {
 
 // Shutdown pauses all active downloads and ensures chunk progress is flushed to SQLite.
 func (e *DownloadEngineService) Shutdown() {
+	if e.bgCancel != nil {
+		e.bgCancel()
+	}
 	_ = e.StopAll()
+}
+
+// PrewarmYouTube resolves a YouTube video's yt-dlp streams asynchronously in the background
+// (singleflight deduplicated per videoID) so starting the download later is instantaneous.
+func (e *DownloadEngineService) PrewarmYouTube(sourceURL, videoID, cookies string) {
+	if videoID == "" || e.mediaExtractor == nil || e.bgCtx == nil || e.bgCtx.Err() != nil {
+		return
+	}
+	canonical := sourceURL
+	if canonical == "" {
+		canonical = "https://www.youtube.com/watch?v=" + videoID
+	}
+
+	e.ytResolvedMu.Lock()
+	if e.ytResolvedMap == nil {
+		e.ytResolvedMap = make(map[string]*ytResolvedEntry)
+	}
+	now := time.Now()
+	if existing, ok := e.ytResolvedMap[videoID]; ok && existing != nil {
+		select {
+		case <-existing.done:
+			if existing.err == nil && existing.info != nil && now.Before(existing.expiresAt) {
+				e.ytResolvedMu.Unlock()
+				return
+			}
+		default:
+			// Already resolving in background
+			e.ytResolvedMu.Unlock()
+			return
+		}
+	}
+	if len(e.ytResolvedMap) > 64 {
+		for k, v := range e.ytResolvedMap {
+			select {
+			case <-v.done:
+				if now.After(v.expiresAt) {
+					delete(e.ytResolvedMap, k)
+				}
+			default:
+			}
+		}
+	}
+	entry := &ytResolvedEntry{done: make(chan struct{})}
+	e.ytResolvedMap[videoID] = entry
+	e.ytResolvedMu.Unlock()
+
+	go func() {
+		pCtx, cancel := context.WithTimeout(e.bgCtx, 45*time.Second)
+		defer cancel()
+		info, err := e.mediaExtractor.ExtractYouTube(pCtx, canonical, videoID, cookies)
+
+		e.ytResolvedMu.Lock()
+		if err == nil && info != nil && len(info.Formats) > 0 {
+			entry.info = info
+			entry.expiresAt = time.Now().Add(10 * time.Minute)
+		} else {
+			if err == nil {
+				err = fmt.Errorf("yt-dlp returned no formats")
+			}
+			entry.err = err
+			if e.ytResolvedMap[videoID] == entry {
+				delete(e.ytResolvedMap, videoID)
+			}
+		}
+		e.ytResolvedMu.Unlock()
+		close(entry.done)
+	}()
+}
+
+// PrewarmYouTubeFromRequest detects whether a pending Download File Info request points to
+// YouTube and starts warming its yt-dlp stream URLs while the user reviews the modal.
+func (e *DownloadEngineService) PrewarmYouTubeFromRequest(req models.AddDownloadRequest) {
+	if e.mediaExtractor == nil {
+		return
+	}
+	var sourceURL, videoID string
+	if id, ok := e.mediaExtractor.IsYouTubeURL(req.SourceURL); ok && id != "" {
+		sourceURL, videoID = req.SourceURL, id
+	} else if id, ok := e.mediaExtractor.IsYouTubeURL(req.URL); ok && id != "" {
+		sourceURL, videoID = req.URL, id
+	} else if strings.Contains(strings.ToLower(req.URL), "googlevideo.com") {
+		if id, ok := e.mediaExtractor.IsYouTubeURL(req.Referer); ok && id != "" {
+			sourceURL, videoID = req.Referer, id
+		} else if ref, found := e.lookupYouTubePreview(req.URL); found {
+			sourceURL, videoID = ref.sourceURL, ref.videoID
+		}
+	}
+	if videoID != "" {
+		e.PrewarmYouTube(sourceURL, videoID, req.Cookies)
+	}
+}
+
+func (e *DownloadEngineService) cacheYouTubeResolved(videoID string, info *models.MediaInfo) {
+	if videoID == "" || info == nil || len(info.Formats) == 0 {
+		return
+	}
+	done := make(chan struct{})
+	close(done)
+	e.ytResolvedMu.Lock()
+	if e.ytResolvedMap == nil {
+		e.ytResolvedMap = make(map[string]*ytResolvedEntry)
+	}
+	e.ytResolvedMap[videoID] = &ytResolvedEntry{
+		info:      info,
+		done:      done,
+		expiresAt: time.Now().Add(10 * time.Minute),
+	}
+	e.ytResolvedMu.Unlock()
+}
+
+func (e *DownloadEngineService) getCachedYouTubeResolved(videoID string) *models.MediaInfo {
+	if videoID == "" {
+		return nil
+	}
+	e.ytResolvedMu.Lock()
+	entry := e.ytResolvedMap[videoID]
+	e.ytResolvedMu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	select {
+	case <-entry.done:
+		if entry.err == nil && entry.info != nil && time.Now().Before(entry.expiresAt) {
+			return entry.info
+		}
+	default:
+	}
+	return nil
+}
+
+func (e *DownloadEngineService) resolveYouTubeCached(ctx context.Context, sourceURL, videoID, cookies string, forceRefresh bool) (*models.MediaInfo, error) {
+	if videoID == "" {
+		return nil, fmt.Errorf("missing YouTube video ID")
+	}
+	if !forceRefresh {
+		e.ytResolvedMu.Lock()
+		entry := e.ytResolvedMap[videoID]
+		e.ytResolvedMu.Unlock()
+		if entry != nil {
+			select {
+			case <-entry.done:
+				if entry.err == nil && entry.info != nil && time.Now().Before(entry.expiresAt) {
+					return entry.info, nil
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+
+	info, err := e.mediaExtractor.ExtractYouTube(ctx, sourceURL, videoID, cookies)
+	if err == nil && info != nil && len(info.Formats) > 0 {
+		e.cacheYouTubeResolved(videoID, info)
+	}
+	return info, err
 }
 
 func googleVideoIdentityKey(rawURL string) string {
@@ -2025,6 +2350,7 @@ func (e *DownloadEngineService) recordYouTubePreview(videoID, sourceURL string, 
 		}
 	}
 
+	isYTDlp := info.Extractor == "ytdlp"
 	for _, f := range info.Formats {
 		if f.URL == "" {
 			continue
@@ -2034,6 +2360,7 @@ func (e *DownloadEngineService) recordYouTubePreview(videoID, sourceURL string, 
 			videoID:   videoID,
 			formatID:  f.ID,
 			quality:   f.Quality,
+			fromYtDlp: isYTDlp || strings.HasPrefix(f.ID, "ytdlp-"),
 			expiresAt: exp,
 		}
 		e.ytPreviewMap[f.URL] = ref

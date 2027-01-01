@@ -29,6 +29,7 @@ type Application struct {
 	FileAssembler  *services.FileAssemblerService
 	DownloadEngine *services.DownloadEngineService
 	QueueScheduler *services.QueueSchedulerService
+	Updater        *services.UpdateService
 
 	// Controllers (bound to Wails frontend)
 	DownloadController *controllers.DownloadController
@@ -82,11 +83,13 @@ func Boot() (*Application, error) {
 		speedLimiter, assembler, events,
 	)
 	scheduler := services.NewQueueSchedulerService(queueRepo, downloadRepo, engine, events)
+	updater := services.NewUpdateService(appCfg.Version, appCfg.DataDir, events)
 
 	// Controllers
 	downloadCtrl := controllers.NewDownloadController(downloadRepo, engine, events)
 	categoryCtrl := controllers.NewCategoryController(categoryRepo, downloadRepo)
 	settingsCtrl := controllers.NewSettingsController(settingRepo, speedLimiter, engine, events)
+	settingsCtrl.SetUpdateService(updater)
 	queueCtrl := controllers.NewQueueController(queueRepo, scheduler)
 	windowCtrl := controllers.NewWindowController(events)
 	childCtrl := controllers.NewChildController(controllers.ChildWindowConfig{IsChild: false})
@@ -113,6 +116,7 @@ func Boot() (*Application, error) {
 		FileAssembler:      assembler,
 		DownloadEngine:     engine,
 		QueueScheduler:     scheduler,
+		Updater:            updater,
 		DownloadController: downloadCtrl,
 		CategoryController: categoryCtrl,
 		SettingsController: settingsCtrl,
@@ -133,10 +137,18 @@ func (a *Application) OnStartup(ctx context.Context) {
 		runtime.EventsEmit(ctx, event, payload)
 	})
 
-	a.DownloadEngine.SetOnQuitRequest(func() {
+	quitApp := func() {
 		a.WindowController.SetForceQuit(true)
+		a.WindowController.CloseAllChildren()
 		runtime.Quit(ctx)
-	})
+	}
+	a.WindowController.SetIdleAfterMainCloseHooks(func() int {
+		return a.DownloadEngine.ActiveCount()
+	}, quitApp)
+	a.DownloadEngine.SetOnQuitRequest(quitApp)
+	if a.Updater != nil {
+		a.Updater.SetOnQuitRequest(quitApp)
+	}
 
 	a.QueueScheduler.StartBackgroundLoop()
 	a.DownloadEngine.MediaTools().EnsureYtDlpAsync()
@@ -145,6 +157,7 @@ func (a *Application) OnStartup(ctx context.Context) {
 	}()
 
 	a.Bridge.SetShowMainWindowHandler(func() {
+		a.WindowController.SetMainHidden(false)
 		runtime.WindowUnminimise(ctx)
 		runtime.WindowShow(ctx)
 		runtime.WindowSetAlwaysOnTop(ctx, true)
@@ -162,9 +175,20 @@ func (a *Application) OnStartup(ctx context.Context) {
 	}
 }
 
-// OnBeforeClose prevents closing the main window while any floating/child window is still open.
-func (a *Application) OnBeforeClose(_ context.Context) bool {
-	return !a.WindowController.CanCloseMainWindow()
+// OnBeforeClose prevents closing the main window while blocking modal windows (Options,
+// Scheduler, Add URL, Delete Confirm, About) remain open, while allowing the main window
+// to hide cleanly when only download lifecycle windows (progress, download-info, complete)
+// are open.
+func (a *Application) OnBeforeClose(ctx context.Context) bool {
+	if !a.WindowController.CanCloseMainWindow() {
+		return true
+	}
+	if a.WindowController.HasAnyChildren() {
+		a.WindowController.SetMainHidden(true)
+		runtime.WindowHide(ctx)
+		return true
+	}
+	return false
 }
 
 // OnShutdown cleanly pauses active downloads, flushes SQLite WAL, and stops background servers.

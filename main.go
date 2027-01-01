@@ -158,17 +158,17 @@ func childWindowDimensions(mode string) (title string, width, height, minW, minH
 	case "download-info":
 		return "Download File Info — NGUN-X", 700, 300, 660, 290
 	case "options":
-		return "NGUN-X Options", 670, 560, 480, 400
+		return "NGUN-X Options", 740, 570, 620, 460
 	case "scheduler":
 		return "Scheduler & Queue Manager — NGUN-X", 640, 460, 480, 340
 	case "progress":
 		return "Download Progress — NGUN-X", 680, 580, 480, 360
 	case "complete":
-		return "Download complete — NGUN-X", 480, 265, 420, 230
+		return "Download complete — NGUN-X", 480, 210, 420, 195
 	case "delete-confirm":
 		return "Confirm Delete — NGUN-X", 460, 260, 380, 230
 	case "about":
-		return "About NGUN-X", 460, 390, 380, 330
+		return "About NGUN-X", 500, 520, 460, 480
 	default:
 		return "NGUN-X", 560, 440, 400, 300
 	}

@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
+import { useI18n } from '../i18n';
 import type { Download } from '../types';
 import { formatBytes, formatDate, formatETA, formatSpeed, queueBadgeLabel } from '../utils/format';
 
@@ -84,6 +85,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onContextMenu,
   onAddUrl,
 }) => {
+  const { t, tCat, tStatus } = useI18n();
   const [sortKey, setSortKey] = useState<SortKey>('lastTryAt');
   const [sortAsc, setSortAsc] = useState(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
@@ -193,18 +195,18 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#2BA1B9]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#094154]">
           <CheckCircle2 size={12} className="text-[#2BA1B9]" />
-          Complete
+          {t('table.statusComplete')}
         </span>
       );
     }
     if (dl.status === 'error') {
       return (
         <span
-          title={dl.errorMessage || 'Download error'}
+          title={dl.errorMessage || t('table.statusError')}
           className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700"
         >
           <AlertCircle size={12} />
-          Error
+          {t('table.statusError')}
         </span>
       );
     }
@@ -212,7 +214,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#C1CCDF]/45 px-2.5 py-0.5 text-[11px] font-medium text-[#094154]/80">
           <Clock size={12} className="text-[#4D909D]" />
-          Queued
+          {t('table.statusQueued')}
         </span>
       );
     }
@@ -221,7 +223,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#2BA1B9]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#094154]">
           <span className="h-1.5 w-1.5 animate-ping rounded-full bg-[#2BA1B9]" />
-          <span className="truncate max-w-[130px]">{dl.statusText || 'Finalizing...'}</span>
+          <span className="truncate max-w-[130px]">{tStatus(dl.statusText) || t('table.statusFinalizing')}</span>
         </span>
       );
     }
@@ -248,14 +250,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   };
 
   const columns: { key: SortKey; label: string; width: string; align?: string }[] = [
-    { key: 'fileName', label: 'File Name', width: 'w-[28%] min-w-[210px]' },
-    { key: 'queueName', label: 'Q', width: 'w-[54px] text-center', align: 'justify-center' },
-    { key: 'totalSize', label: 'Size', width: 'w-[104px]' },
-    { key: 'progress', label: 'Status', width: 'w-[160px]' },
-    { key: 'timeLeftSec', label: 'Time left', width: 'w-[108px]' },
-    { key: 'transferRate', label: 'Transfer rate', width: 'w-[120px]' },
-    { key: 'lastTryAt', label: 'Last Try Date', width: 'w-[152px]' },
-    { key: 'description', label: 'Description', width: 'min-w-[130px]' },
+    { key: 'fileName', label: t('table.colFileName'), width: 'w-[28%] min-w-[210px]' },
+    { key: 'queueName', label: t('table.colQueue'), width: 'w-[54px] text-center', align: 'justify-center' },
+    { key: 'totalSize', label: t('table.colSize'), width: 'w-[104px]' },
+    { key: 'progress', label: t('table.colStatus'), width: 'w-[160px]' },
+    { key: 'timeLeftSec', label: t('table.colTimeLeft'), width: 'w-[108px]' },
+    { key: 'transferRate', label: t('table.colTransferRate'), width: 'w-[120px]' },
+    { key: 'lastTryAt', label: t('table.colLastTry'), width: 'w-[152px]' },
+    { key: 'description', label: t('table.colDescription'), width: 'min-w-[130px]' },
   ];
 
   return (
@@ -265,7 +267,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-xs font-bold tracking-tight text-[#094154]">{filterTitle}</h2>
           <span className="rounded-md bg-[#C1CCDF]/45 px-2 py-0.5 text-[11px] font-medium text-[#094154]/80 tabular-nums">
-            {downloads.length} {downloads.length === 1 ? 'item' : 'items'}
+            {downloads.length} {downloads.length === 1 ? t('table.itemSingular') : t('table.itemPlural')}
           </span>
           {sortedDownloads.length > 0 && (
             <>
@@ -274,7 +276,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                 onClick={toggleSelectAll}
                 className="rounded-md border border-[#C1CCDF] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#094154] transition-colors hover:border-[#2BA1B9] hover:text-[#2BA1B9]"
               >
-                {allVisibleSelected ? 'Batal Pilih' : 'Pilih Semua'}
+                {allVisibleSelected ? t('table.deselectAll') : t('table.selectAll')}
               </button>
               {selectedIds.length > 0 && (
                 <button
@@ -283,7 +285,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200 transition-colors hover:bg-rose-100"
                 >
                   <Trash2 size={11} />
-                  Hapus ({selectedIds.length})
+                  {t('table.deleteCount', { count: selectedIds.length })}
                 </button>
               )}
             </>
@@ -296,7 +298,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter files or URLs..."
+            placeholder={t('table.searchPlaceholder')}
             className="w-full rounded-lg border border-[#C1CCDF] bg-white py-1.5 pr-3 pl-8 text-xs text-[#094154] placeholder-[#094154]/40 transition-colors focus:border-[#2BA1B9] focus:outline-none focus:ring-2 focus:ring-[#2BA1B9]/20"
           />
         </div>
@@ -309,12 +311,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             <div className="mb-4 flex h-20 w-20 items-center justify-center">
               <AppLogo size={72} />
             </div>
-            <h3 className="text-sm font-bold text-[#094154]">No downloads in this view</h3>
+            <h3 className="text-sm font-bold text-[#094154]">{t('table.emptyTitle')}</h3>
             <p className="mt-1 max-w-sm text-xs text-[#094154]/60">
-              Click <span className="font-semibold text-[#094154]">Add URL</span> to launch a multi-threaded segmented download, or send links via the local browser bridge at{' '}
-              <code className="rounded bg-[#C1CCDF]/40 px-1.5 py-0.5 text-[11px] text-[#094154]">
-                127.0.0.1:45890
-              </code>.
+              {t('table.emptyDescPrefix')}{' '}
+              <span className="font-semibold text-[#094154]">{t('toolbar.addUrl')}</span>{' '}
+              {t('table.emptyDescSuffix')}
             </p>
             <button
               type="button"
@@ -322,7 +323,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
               className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[#2BA1B9] px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-[#2BA1B9]/25 transition-colors hover:bg-[#4D909D]"
             >
               <Plus size={15} />
-              Add Download URL
+              {t('table.addDownloadUrl')}
             </button>
           </div>
         ) : (
@@ -335,7 +336,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                     type="checkbox"
                     checked={allVisibleSelected}
                     onChange={toggleSelectAll}
-                    title="Pilih Semua / Batal Pilih"
+                    title={t('table.selectAllTooltip')}
                     aria-label="Select all downloads"
                     className="h-3.5 w-3.5 cursor-pointer rounded border-[#C1CCDF] accent-[#2BA1B9]"
                   />
@@ -417,14 +418,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                                 e.stopPropagation();
                                 onOpenProgress(dl);
                               }}
-                              title="Open download progress window"
+                              title={t('table.openProgressTooltip')}
                               className="opacity-0 transition-opacity group-hover:opacity-100 rounded p-0.5 text-[#4D909D] hover:bg-[#2BA1B9]/15 hover:text-[#2BA1B9]"
                             >
                               <ExternalLink size={12} />
                             </button>
                           </div>
                           <div className="truncate text-[10px] text-[#094154]/50" title={dl.url}>
-                            {dl.category} • {dl.connections} conn
+                            {tCat(dl.category)} • {t('table.connShort', { count: dl.connections })}
                           </div>
                         </div>
                       </div>
@@ -442,7 +443,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
 
                     {/* Size */}
                     <td className="px-3 py-2.5 font-medium text-[#094154]/85 tabular-nums whitespace-nowrap">
-                      {dl.totalSize > 0 ? formatBytes(dl.totalSize) : dl.downloaded > 0 ? formatBytes(dl.downloaded) : 'Unknown'}
+                      {dl.totalSize > 0 ? formatBytes(dl.totalSize) : dl.downloaded > 0 ? formatBytes(dl.downloaded) : t('common.unknown')}
                     </td>
 
                     {/* Status */}

@@ -23,4 +23,5 @@ type AppSettings struct {
 	CategorizeSubfolders   bool   `json:"categorizeSubfolders"`
 	MaxRetries             int    `json:"maxRetries"`
 	ShowTrayNotifications  bool   `json:"showTrayNotifications"`
+	Language               string `json:"language"`
 }

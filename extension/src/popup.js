@@ -73,9 +73,18 @@ function showStatus(text, isErr = false) {
 
 function renderMedia(items, tabUrl) {
   const container = document.getElementById('mediaList');
-  container.innerHTML = '';
+  container.replaceChildren();
   if (!items || items.length === 0) {
-    container.innerHTML = `<div class="empty">No direct streams sniffed yet.<br/>Click <strong>Inspect Page</strong> to detect YouTube/embedded videos.</div>`;
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.appendChild(document.createTextNode('No direct streams sniffed yet.'));
+    empty.appendChild(document.createElement('br'));
+    empty.appendChild(document.createTextNode('Click '));
+    const strong = document.createElement('strong');
+    strong.textContent = 'Inspect Page';
+    empty.appendChild(strong);
+    empty.appendChild(document.createTextNode(' to detect YouTube/embedded videos.'));
+    container.appendChild(empty);
     return;
   }
 
@@ -85,10 +94,20 @@ function renderMedia(items, tabUrl) {
 
     const info = document.createElement('div');
     info.className = 'media-info';
-    info.innerHTML = `
-      <div class="media-name" title="${item.fileName || item.label}">${item.quality ? `[${item.quality}] ` : ''}${item.label || item.fileName}</div>
-      <div class="media-sub">${(item.ext || item.container || 'media').toUpperCase()} • ${item.durationText || formatBytes(item.size || (item.fileSize || 0) + (item.audioSize || 0))}</div>
-    `;
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'media-name';
+    nameEl.title = item.fileName || item.label || '';
+    nameEl.textContent = `${item.quality ? `[${item.quality}] ` : ''}${item.label || item.fileName || ''}`;
+
+    const subEl = document.createElement('div');
+    subEl.className = 'media-sub';
+    subEl.textContent = `${(item.ext || item.container || 'media').toUpperCase()} • ${
+      item.durationText || formatBytes(item.size || (item.fileSize || 0) + (item.audioSize || 0))
+    }`;
+
+    info.appendChild(nameEl);
+    info.appendChild(subEl);
 
     const btn = document.createElement('button');
     btn.type = 'button';

@@ -5,7 +5,25 @@
   const ext = IS_FIREFOX ? browser : chrome;
   const HOST_ID = 'ngunx-media-overlay-host';
 
+  function isExtContextValid() {
+    try {
+      return Boolean(ext && ext.runtime && ext.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function getExtUrlSafe(path) {
+    try {
+      if (!isExtContextValid() || typeof ext.runtime.getURL !== 'function') return '';
+      return ext.runtime.getURL(path);
+    } catch {
+      return '';
+    }
+  }
+
   function sendMsgSafe(message) {
+    if (!isExtContextValid()) return Promise.resolve(null);
     return new Promise((resolve) => {
       try {
         if (IS_FIREFOX) {
@@ -118,6 +136,209 @@
   let probeError = '';
   let probePromise = null;
   let autoProbeScheduledForUrl = '';
+  const ytPlayerCache = new Map();
+
+  function getCurrentYouTubeVideoId(rawUrl = location.href) {
+    try {
+      const u = new URL(rawUrl);
+      const h = u.hostname.toLowerCase();
+      if (!/(^|\.)youtube\.com$/i.test(h)) return '';
+      if (u.pathname === '/watch') return u.searchParams.get('v') || '';
+      const m = u.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{6,})/);
+      return m ? m[1] : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function buildProbeResultFromYtPlayer(data, pageUrl) {
+    if (!data?.videoId) return null;
+    const videoId = data.videoId;
+    const title = (data.title || `youtube_${videoId}`).trim();
+    const safeTitle = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 140);
+    const canonicalWatch = `https://www.youtube.com/watch?v=${videoId}`;
+
+    const adaptive = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+    const progressive = Array.isArray(data.formats) ? data.formats : [];
+
+    let bestMP4Audio = null;
+    const audioTracks = [];
+    for (const f of adaptive) {
+      const ml = String(f.mimeType || '').toLowerCase();
+      if (ml.startsWith('audio/mp4')) {
+        audioTracks.push(f);
+        if (!bestMP4Audio || f.itag === 140 || (bestMP4Audio.itag !== 140 && f.bitrate > bestMP4Audio.bitrate)) {
+          bestMP4Audio = f;
+        }
+      } else if (ml.startsWith('audio/webm')) {
+        audioTracks.push(f);
+      }
+    }
+
+    const formats = [];
+    const previewUrlFor = (f) => f.url || `${canonicalWatch}&itag=${f.itag}`;
+
+    const isBetterCandidate = (f, prev) => {
+      if (!prev) return true;
+      const curFps = Number(f.fps) || 0;
+      const oldFps = Number(prev.fps) || 0;
+      if (curFps !== oldFps) return curFps > oldFps;
+      const curBr = Number(f.bitrate) || 0;
+      const oldBr = Number(prev.bitrate) || 0;
+      if (curBr !== oldBr) return curBr > oldBr;
+      return (parseInt(f.contentLength || '0', 10) || 0) > (parseInt(prev.contentLength || '0', 10) || 0);
+    };
+
+    const progressiveByHeight = new Map();
+    for (const f of progressive) {
+      const h = Number(f.height) || 0;
+      const q = f.qualityLabel || (h ? `${h}p` : '360p');
+      if (!progressiveByHeight.has(h)) progressiveByHeight.set(h, []);
+      progressiveByHeight.get(h).push({
+        id: `prog-${f.itag}`,
+        label: `${q} MP4 (Direct Video + Audio)`,
+        quality: q,
+        container: 'mp4',
+        videoCodec: 'H.264',
+        url: previewUrlFor(f),
+        fileSize: parseInt(f.contentLength || '0', 10) || 0,
+        audioSize: 0,
+        hasVideo: true,
+        hasAudio: true,
+        needsMux: false,
+        suggestedName: `${safeTitle} [${q}].mp4`,
+        category: 'Video',
+        referer: canonicalWatch,
+      });
+    }
+
+    const vp9ByHeight = new Map();
+    const h264ByHeight = new Map();
+    const av1ByHeight = new Map();
+    const allHeightSet = new Set(progressiveByHeight.keys());
+
+    for (const f of adaptive) {
+      const ml = String(f.mimeType || '').toLowerCase();
+      if (!f.height) continue;
+      if (ml.startsWith('video/webm') || ml.includes('vp9') || ml.includes('vp09')) {
+        if (isBetterCandidate(f, vp9ByHeight.get(f.height))) {
+          vp9ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
+      } else if (ml.startsWith('video/mp4') && ml.includes('avc1')) {
+        if (isBetterCandidate(f, h264ByHeight.get(f.height))) {
+          h264ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
+      } else if (ml.startsWith('video/mp4') && ml.includes('av01')) {
+        if (isBetterCandidate(f, av1ByHeight.get(f.height))) {
+          av1ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
+      }
+    }
+
+    const audioUrl = bestMP4Audio ? previewUrlFor(bestMP4Audio) : '';
+    const audioSize = bestMP4Audio ? parseInt(bestMP4Audio.contentLength || '0', 10) || 0 : 0;
+
+    const pushAdaptive = (idPrefix, codecOverride, f) => {
+      const ml = String(f.mimeType || '').toLowerCase();
+      const codec = codecOverride || (ml.includes('avc1') ? 'H.264' : ml.includes('av01') ? 'AV1' : ml.includes('vp9') || ml.includes('vp09') ? 'VP9' : 'MP4');
+      const q = f.qualityLabel || (Number(f.fps) >= 50 ? `${f.height}p${f.fps}` : `${f.height}p`);
+      formats.push({
+        id: `${idPrefix}-${f.itag}`,
+        label: `${q} MP4 • ${codec}${audioUrl ? ' (Video + Audio)' : ' (Video Only)'}`,
+        quality: q,
+        container: 'mp4',
+        videoCodec: codec,
+        audioCodec: 'AAC',
+        url: previewUrlFor(f),
+        audioUrl,
+        fileSize: parseInt(f.contentLength || '0', 10) || 0,
+        audioSize,
+        hasVideo: true,
+        hasAudio: Boolean(audioUrl),
+        needsMux: Boolean(audioUrl),
+        suggestedName: `${safeTitle} [${q}].mp4`,
+        category: 'Video',
+        referer: canonicalWatch,
+      });
+    };
+
+    Array.from(allHeightSet)
+      .sort((a, b) => b - a)
+      .forEach((h) => {
+        const vp9F = vp9ByHeight.get(h);
+        const h264F = h264ByHeight.get(h);
+        if (vp9F) pushAdaptive('vp9', 'VP9', vp9F);
+        if (h264F) pushAdaptive('mp4', 'H.264', h264F);
+        if (!vp9F && !h264F && av1ByHeight.has(h)) {
+          pushAdaptive('mp4', 'AV1', av1ByHeight.get(h));
+        }
+        const progs = progressiveByHeight.get(h);
+        if (progs?.length) formats.push(...progs);
+      });
+
+    audioTracks.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const seenAudio = new Set();
+    for (const a of audioTracks) {
+      const ml = String(a.mimeType || '').toLowerCase();
+      const extName = ml.startsWith('audio/webm') ? 'webm' : 'm4a';
+      const kbps = Math.round((a.bitrate || 0) / 1000);
+      const key = `${extName}-${Math.floor(kbps / 16)}`;
+      if (seenAudio.has(key)) continue;
+      seenAudio.add(key);
+      formats.push({
+        id: `audio-${a.itag}`,
+        label: `Audio Only • ${extName.toUpperCase()} (${kbps} kbps)`,
+        quality: `${kbps} kbps`,
+        container: extName,
+        audioCodec: extName === 'webm' ? 'Opus' : 'AAC',
+        url: previewUrlFor(a),
+        fileSize: parseInt(a.contentLength || '0', 10) || 0,
+        audioSize: 0,
+        hasVideo: false,
+        hasAudio: true,
+        needsMux: false,
+        suggestedName: `${safeTitle}.${extName}`,
+        category: 'Music',
+        referer: canonicalWatch,
+      });
+    }
+
+    if (formats.length === 0) return null;
+    return {
+      url: pageUrl,
+      finalUrl: formats[0].url,
+      fileName: formats[0].suggestedName,
+      fileSize: formats[0].fileSize + (formats[0].audioSize || 0),
+      resumeCapable: true,
+      category: formats[0].category,
+      isMediaPage: true,
+      media: {
+        platform: 'YouTube',
+        title,
+        author: data.author || '',
+        durationSeconds: data.lengthSeconds || 0,
+        sourceUrl: canonicalWatch,
+        extractor: 'browser-yt-player',
+        formats,
+      },
+    };
+  }
+
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || ev.data?.type !== 'NGUNX_YT_PLAYER_DATA' || !ev.data.data?.videoId) return;
+    const built = buildProbeResultFromYtPlayer(ev.data.data, location.href);
+    if (!built) return;
+    ytPlayerCache.set(ev.data.data.videoId, built);
+    const curId = getCurrentYouTubeVideoId(location.href);
+    if (curId && curId === ev.data.data.videoId && (!probedResult || !probedResult.media?.formats?.length)) {
+      probedResult = built;
+      probeError = '';
+      render();
+    }
+  });
   let dropdownOpen = false;
   let toastText = '';
   let toastIsError = false;
@@ -602,7 +823,12 @@
 
     const logoImg = document.createElement('img');
     logoImg.className = 'logo';
-    logoImg.src = ext.runtime.getURL('icons/icon32.png');
+    const logoUrl = getExtUrlSafe('icons/icon32.png');
+    if (logoUrl) {
+      logoImg.src = logoUrl;
+    } else {
+      logoImg.style.display = 'none';
+    }
     logoImg.alt = 'NGUN-X';
 
     pillLabelEl = document.createElement('span');
@@ -811,11 +1037,18 @@
   async function triggerProbeIfNeeded(force = false) {
     const targetUrl = location.href;
     if (!/^https?:\/\//i.test(targetUrl)) return;
-    if (!force && probedResult && probedResult.url === targetUrl) return;
+    if (!force && probedResult && probedResult.url === targetUrl && probedResult.media?.extractor !== 'browser-yt-player') return;
     if (probePromise) return probePromise;
 
-    probeLoading = true;
-    probeError = '';
+    const ytId = getCurrentYouTubeVideoId(targetUrl);
+    const browserFallback = ytId ? ytPlayerCache.get(ytId) : null;
+    if (browserFallback && (!probedResult || force)) {
+      probedResult = { ...browserFallback, url: targetUrl };
+      probeError = '';
+    }
+
+    probeLoading = !probedResult;
+    if (!probedResult) probeError = '';
     render();
 
     probePromise = (async () => {
@@ -833,11 +1066,23 @@
           probedResult = resp.result;
           probeError = '';
         } else if (isVideoPage()) {
-          probeError = resp?.error || 'Could not detect video streams. Make sure NGUN-X Desktop is running.';
+          const fallback = ytId ? ytPlayerCache.get(ytId) : null;
+          if (fallback) {
+            probedResult = { ...fallback, url: targetUrl };
+            probeError = '';
+          } else {
+            probeError = resp?.error || 'Could not detect video streams. Make sure NGUN-X Desktop is running.';
+          }
         }
       } catch (e) {
         if (location.href === targetUrl && isVideoPage()) {
-          probeError = e?.message || 'NGUN-X Desktop is not running on 127.0.0.1:45890.';
+          const fallback = ytId ? ytPlayerCache.get(ytId) : null;
+          if (fallback) {
+            probedResult = { ...fallback, url: targetUrl };
+            probeError = '';
+          } else {
+            probeError = e?.message || 'NGUN-X Desktop is not running on 127.0.0.1:45890.';
+          }
         }
       } finally {
         probeLoading = false;
@@ -1217,6 +1462,10 @@
   // Watch SPA navigation & newly added <video>/<audio> elements ONLY (never fire on player clock ticks!)
   let scanTimer = null;
   const observer = new MutationObserver((mutations) => {
+    if (!isExtContextValid()) {
+      observer.disconnect();
+      return;
+    }
     let urlChanged = false;
     if (location.href !== lastPageUrl) {
       resetPageState();

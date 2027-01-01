@@ -401,3 +401,37 @@ func TestLiveYouTubePauseResume(t *testing.T) {
 	}
 }
 
+func TestAddDownloadDefersYouTubeResolutionWhenFilenameKnown(t *testing.T) {
+	engine, _, _, _, _, _ := setupTestEngine(t)
+
+	dl, err := engine.AddDownload(models.AddDownloadRequest{
+		URL:               "https://rr1---sn-test.googlevideo.com/videoplayback?itag=136",
+		SourceURL:         "https://www.youtube.com/watch?v=1iaForya1p0",
+		FileName:          "KAJAWI - BHARATAYUDA [720p60].mp4",
+		FileSize:          77930000,
+		PreferredFormatID: "mp4-136",
+		PreferredQuality:  "720p60",
+		Cookies:           "SID=cookie_val",
+		Headers: map[string]string{
+			"Origin":            "https://www.youtube.com",
+			"X-Browser-Channel": "stable",
+		},
+		StartImmediately: false,
+	})
+	if err != nil {
+		t.Fatalf("AddDownload should defer YouTube resolution without failing immediately: %v", err)
+	}
+	if dl.URL != "https://www.youtube.com/watch?v=1iaForya1p0" {
+		t.Errorf("dl.URL = %q, want canonical watch URL", dl.URL)
+	}
+	if dl.Headers["X-NGUNX-YT-PENDING"] != "1" {
+		t.Errorf("expected X-NGUNX-YT-PENDING=1, got headers=%+v", dl.Headers)
+	}
+	if dl.Headers["X-NGUNX-YT-FMT"] != "mp4-136" || dl.Headers["X-NGUNX-YT-QUALITY"] != "720p60" {
+		t.Errorf("expected preferred format hints preserved, got %+v", dl.Headers)
+	}
+	if dl.Headers["Origin"] != "" || dl.Headers["X-Browser-Channel"] != "" {
+		t.Errorf("expected browser player headers stripped, got %+v", dl.Headers)
+	}
+}
+

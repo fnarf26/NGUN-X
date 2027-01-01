@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"ngun-x/app/models"
@@ -20,6 +21,7 @@ type SettingsController struct {
 	settingRepo  *repositories.SettingRepository
 	speedLimiter *services.SpeedLimiterService
 	engine       *services.DownloadEngineService
+	updater      *services.UpdateService
 	bridge       BridgeInspector
 	events       *services.EventBus
 }
@@ -44,6 +46,58 @@ func (c *SettingsController) SetBridgeInspector(b BridgeInspector) {
 	c.bridge = b
 }
 
+// SetUpdateService attaches the GitHub Releases auto-updater service.
+func (c *SettingsController) SetUpdateService(u *services.UpdateService) {
+	c.updater = u
+}
+
+// GetAppVersion returns the running NGUN-X semantic version.
+func (c *SettingsController) GetAppVersion() string {
+	if c.updater != nil {
+		return c.updater.CurrentVersion()
+	}
+	return "1.2.0"
+}
+
+// CheckForUpdate queries GitHub Releases to check whether a newer NGUN-X version is available.
+func (c *SettingsController) CheckForUpdate() (*services.UpdateCheckResult, error) {
+	if c.updater == nil {
+		return nil, fmt.Errorf("update service not initialized")
+	}
+	return c.updater.CheckForUpdate(context.Background())
+}
+
+// StartUpdateDownload downloads the latest GitHub Release package in the background with live progress events.
+func (c *SettingsController) StartUpdateDownload() (services.UpdateDownloadState, error) {
+	if c.updater == nil {
+		return services.UpdateDownloadState{Status: "error", ErrorMessage: "update service not initialized"}, fmt.Errorf("update service not initialized")
+	}
+	return c.updater.StartDownload()
+}
+
+// GetUpdateStatus returns the current update download/install state.
+func (c *SettingsController) GetUpdateStatus() services.UpdateDownloadState {
+	if c.updater == nil {
+		return services.UpdateDownloadState{Status: "idle"}
+	}
+	return c.updater.Status()
+}
+
+// CancelUpdateDownload cancels an in-progress update download.
+func (c *SettingsController) CancelUpdateDownload() {
+	if c.updater != nil {
+		c.updater.CancelDownload()
+	}
+}
+
+// InstallUpdate launches the downloaded update package and gracefully closes NGUN-X.
+func (c *SettingsController) InstallUpdate() error {
+	if c.updater == nil {
+		return fmt.Errorf("update service not initialized")
+	}
+	return c.updater.InstallUpdate()
+}
+
 // GetSettings loads the full AppSettings object.
 func (c *SettingsController) GetSettings() (models.AppSettings, error) {
 	return c.settingRepo.LoadAppSettings()
@@ -59,6 +113,9 @@ func (c *SettingsController) SaveSettings(s models.AppSettings) error {
 	}
 	if s.MaxConcurrentDownloads < 1 {
 		s.MaxConcurrentDownloads = 1
+	}
+	if s.Language != "id" {
+		s.Language = "en"
 	}
 	if err := c.settingRepo.SaveAppSettings(s); err != nil {
 		return err
@@ -96,6 +153,9 @@ func (c *SettingsController) GetBridgeStatus() map[string]any {
 		if c.bridge.Address() != "" {
 			addr = c.bridge.Address()
 		}
+	}
+	if settings, err := c.settingRepo.LoadAppSettings(); err == nil && !settings.BridgeEnabled {
+		running = false
 	}
 	limitOn, limitBPS := c.speedLimiter.GetGlobalLimit()
 	return map[string]any{

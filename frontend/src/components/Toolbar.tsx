@@ -12,6 +12,7 @@ import {
   CircleStop,
 } from 'lucide-react';
 import type { Download } from '../types';
+import { useI18n } from '../i18n';
 
 interface ToolbarProps {
   selectedDownloads: Download[];
@@ -152,6 +153,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onStartQueue,
   onStopQueue,
 }) => {
+  const { t } = useI18n();
   const hasSelection = selectedDownloads.length > 0;
   const canResume = selectedDownloads.some(
     (d) => d.status === 'paused' || d.status === 'queued' || d.status === 'error'
@@ -164,99 +166,99 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[#C1CCDF]/80 bg-white px-3 py-2 shadow-[0_1px_2px_rgba(9,65,84,0.04)]">
       {/* Primary Add & Transfer Controls */}
       <ToolbarButton
-        label="Add URL"
+        label={t('toolbar.addUrl')}
         icon={<PlusCircle size={18} strokeWidth={2.2} />}
         onClick={onAddUrl}
         tone="primary"
         showLabel={showLabels}
-        title="Add a new download URL (Ctrl+N)"
+        title={t('toolbar.addUrlTitle')}
       />
       <ToolbarButton
-        label="Resume"
+        label={t('toolbar.resume')}
         icon={<Play size={17} strokeWidth={2.2} />}
         onClick={onResume}
         disabled={!canResume}
         tone="emerald"
         showLabel={showLabels}
-        title="Resume selected download(s)"
+        title={t('toolbar.resumeTitle')}
       />
       <ToolbarButton
-        label="Stop"
+        label={t('toolbar.stop')}
         icon={<Square size={16} strokeWidth={2.2} />}
         onClick={onStop}
         disabled={!canStop}
         tone="sand"
         showLabel={showLabels}
-        title="Pause selected download(s)"
+        title={t('toolbar.stopTitle')}
       />
       <ToolbarButton
-        label="Stop All"
+        label={t('toolbar.stopAll')}
         icon={<OctagonX size={17} strokeWidth={2.1} />}
         onClick={onStopAll}
         disabled={activeCount === 0}
         tone="rose"
         showLabel={showLabels}
-        title="Pause all active downloads"
+        title={t('toolbar.stopAllTitle')}
       />
 
       <div className="mx-1 h-9 w-px shrink-0 bg-[#C1CCDF]/75" />
 
       {/* Cleanup Controls */}
       <ToolbarButton
-        label="Delete"
+        label={t('toolbar.delete')}
         icon={<Trash2 size={17} strokeWidth={2} />}
         onClick={onDelete}
         disabled={!hasSelection}
         tone="rose"
         showLabel={showLabels}
-        title="Delete selected download(s)"
+        title={t('toolbar.deleteTitle')}
       />
       <ToolbarButton
-        label="Delete Completed"
+        label={t('toolbar.deleteCompleted')}
         icon={<CheckCheck size={17} strokeWidth={2.1} />}
         onClick={onDeleteCompleted}
         disabled={!hasCompleted}
         tone="mutedTeal"
         showLabel={showLabels}
-        title="Remove all completed items from list"
+        title={t('toolbar.deleteCompletedTitle')}
       />
 
       <div className="mx-1 h-9 w-px shrink-0 bg-[#C1CCDF]/75" />
 
       {/* Settings & Queue Controls */}
       <ToolbarButton
-        label="Options"
+        label={t('toolbar.options')}
         icon={<SlidersHorizontal size={17} strokeWidth={2} />}
         onClick={onOptions}
         tone="navy"
         showLabel={showLabels}
-        title="Configure connections, folders, speed limit, and bridge"
+        title={t('toolbar.optionsTitle')}
       />
       <ToolbarButton
-        label="Scheduler"
+        label={t('toolbar.scheduler')}
         icon={<CalendarClock size={17} strokeWidth={2} />}
         onClick={onScheduler}
         tone="sand"
         showLabel={showLabels}
-        title="Manage queues and scheduled download windows"
+        title={t('toolbar.schedulerTitle')}
       />
       <ToolbarButton
-        label="Start Queue"
+        label={t('toolbar.startQueue')}
         icon={<ListVideo size={17} strokeWidth={2.1} />}
         onClick={onStartQueue}
         active={isAnyQueueRunning}
         tone="teal"
         showLabel={showLabels}
-        title="Start processing the active download queue"
+        title={t('toolbar.startQueueTitle')}
       />
       <ToolbarButton
-        label="Stop Queue"
+        label={t('toolbar.stopQueue')}
         icon={<CircleStop size={17} strokeWidth={2.1} />}
         onClick={onStopQueue}
         disabled={!isAnyQueueRunning}
         tone="rose"
         showLabel={showLabels}
-        title="Stop active download queue"
+        title={t('toolbar.stopQueueTitle')}
       />
     </div>
   );

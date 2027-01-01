@@ -140,6 +140,12 @@ func (b *BridgeServer) Start() error {
 	mux.HandleFunc("/api/v1/bridge-status", b.withCORS(b.handleBridgeStatus))
 	mux.HandleFunc("/api/v1/media-tools", b.withCORS(b.handleMediaTools))
 	mux.HandleFunc("/api/v1/media-tools/ensure", b.withCORS(b.handleEnsureMediaTools))
+	mux.HandleFunc("/api/v1/updater/version", b.withCORS(b.handleUpdaterVersion))
+	mux.HandleFunc("/api/v1/updater/check", b.withCORS(b.handleUpdaterCheck))
+	mux.HandleFunc("/api/v1/updater/download", b.withCORS(b.handleUpdaterDownload))
+	mux.HandleFunc("/api/v1/updater/status", b.withCORS(b.handleUpdaterStatus))
+	mux.HandleFunc("/api/v1/updater/cancel", b.withCORS(b.handleUpdaterCancel))
+	mux.HandleFunc("/api/v1/updater/install", b.withCORS(b.handleUpdaterInstall))
 	mux.HandleFunc("/api/v1/queues", b.withCORS(b.handleQueues))
 	mux.HandleFunc("/api/v1/queues/update", b.withCORS(b.handleQueueUpdate))
 	mux.HandleFunc("/api/v1/queues/start", b.withCORS(b.handleQueueStart))
@@ -232,9 +238,33 @@ func (b *BridgeServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func isBrowserExtensionOrigin(origin string) bool {
+	lower := strings.ToLower(strings.TrimSpace(origin))
+	return strings.HasPrefix(lower, "chrome-extension://") ||
+		strings.HasPrefix(lower, "moz-extension://")
+}
+
+func (b *BridgeServer) isBridgeDisabledForExtension(r *http.Request) bool {
+	if !isBrowserExtensionOrigin(r.Header.Get("Origin")) {
+		return false
+	}
+	if b.settings == nil {
+		return false
+	}
+	cfg, err := b.settings.GetSettings()
+	if err != nil {
+		return false
+	}
+	return !cfg.BridgeEnabled
+}
+
 func (b *BridgeServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -248,6 +278,10 @@ func (b *BridgeServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (b *BridgeServer) handleProbe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
 		return
 	}
 	var payload struct {
@@ -279,6 +313,10 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, list)
 
 	case http.MethodPost:
+		if b.isBridgeDisabledForExtension(r) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
+			return
+		}
 		var req models.AddDownloadRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
@@ -313,6 +351,10 @@ func (b *BridgeServer) handleDownloads(w http.ResponseWriter, r *http.Request) {
 func (b *BridgeServer) handlePendingDownloads(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if b.isBridgeDisabledForExtension(r) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser extension bridge is disabled in NGUN-X Options"})
 		return
 	}
 	var req models.AddDownloadRequest
@@ -354,6 +396,10 @@ func (b *BridgeServer) handlePendingDownloads(w http.ResponseWriter, r *http.Req
 		ExpiresAt: now.Add(30 * time.Minute),
 	}
 	b.pendingMu.Unlock()
+
+	if b.download != nil {
+		b.download.PrewarmYouTube(req)
+	}
 
 	if b.window != nil {
 		if err := b.window.OpenChildWindow("download-info", token); err != nil {
@@ -679,6 +725,69 @@ func (b *BridgeServer) handleEnsureMediaTools(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (b *BridgeServer) handleUpdaterVersion(w http.ResponseWriter, r *http.Request) {
+	ver := b.version
+	if b.settings != nil {
+		ver = b.settings.GetAppVersion()
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"version": ver})
+}
+
+func (b *BridgeServer) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	res, err := b.settings.CheckForUpdate()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (b *BridgeServer) handleUpdaterDownload(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	st, err := b.settings.StartUpdateDownload()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"state": st, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, st)
+}
+
+func (b *BridgeServer) handleUpdaterStatus(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, b.settings.GetUpdateStatus())
+}
+
+func (b *BridgeServer) handleUpdaterCancel(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	b.settings.CancelUpdateDownload()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+}
+
+func (b *BridgeServer) handleUpdaterInstall(w http.ResponseWriter, r *http.Request) {
+	if b.settings == nil || r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "not allowed"})
+		return
+	}
+	if err := b.settings.InstallUpdate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "installing"})
 }
 
 func (b *BridgeServer) handleQueues(w http.ResponseWriter, r *http.Request) {

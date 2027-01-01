@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Trash2 } from 'lucide-react';
+import { useI18n } from '../i18n';
 
 interface DeleteConfirmModalProps {
   count: number;
@@ -14,6 +15,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  const { t } = useI18n();
   const [deleteFromDisk, setDeleteFromDisk] = useState(false);
 
   return (
@@ -26,11 +28,13 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
           <p className="pt-1 leading-relaxed">
             {count === 1 && singleName ? (
               <>
-                Remove <strong className="break-all">{singleName}</strong> from your download list?
+                {t('delete.singlePrefix')} <strong className="break-all">{singleName}</strong>{' '}
+                {t('delete.singleSuffix')}
               </>
             ) : (
               <>
-                Remove <strong>{count} selected downloads</strong> from your download list?
+                {t('delete.multiPrefix')}{' '}
+                <strong>{t('delete.multiCount', { count })}</strong> {t('delete.multiSuffix')}
               </>
             )}
           </p>
@@ -43,9 +47,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
             onChange={(e) => setDeleteFromDisk(e.target.checked)}
             className="h-4 w-4 accent-rose-600"
           />
-          <span className="font-medium text-[#094154]">
-            Also delete downloaded file(s) permanently from disk
-          </span>
+          <span className="font-medium text-[#094154]">{t('delete.fromDisk')}</span>
         </label>
       </div>
 
@@ -55,14 +57,14 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
           onClick={onClose}
           className="rounded-xl px-4 py-2 text-xs font-semibold text-[#094154]/70 hover:bg-[#C1CCDF]/30"
         >
-          Cancel
+          {t('common.cancel')}
         </button>
         <button
           type="button"
           onClick={() => onConfirm(deleteFromDisk)}
           className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-rose-700"
         >
-          Delete
+          {t('common.delete')}
         </button>
       </div>
     </div>

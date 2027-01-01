@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,10 +39,23 @@ type MediaToolService struct {
 
 // NewMediaToolService constructs a MediaToolService.
 func NewMediaToolService(dataDir string, events *EventBus) *MediaToolService {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+	}
 	return &MediaToolService{
 		dataDir: dataDir,
-		client:  &http.Client{Timeout: 5 * time.Minute},
-		events:  events,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   90 * time.Second,
+		},
+		events: events,
 	}
 }
 
@@ -70,18 +85,19 @@ func (s *MediaToolService) FindFFmpeg() string {
 func (s *MediaToolService) findTool(fileName, cmdName string) string {
 	var candidates []string
 
-	// 1. Portable / bundled beside ngun-x.exe
+	// 1. Managed <DataDir>/bin directory first so user-triggered updates take precedence
+	// over older bundled binaries shipped beside ngun-x.exe.
+	if s.dataDir != "" {
+		candidates = append(candidates, filepath.Join(s.BinDir(), fileName))
+	}
+
+	// 2. Portable / bundled beside ngun-x.exe
 	if exePath, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exePath)
 		candidates = append(candidates,
 			filepath.Join(exeDir, fileName),
 			filepath.Join(exeDir, "bin", fileName),
 		)
-	}
-
-	// 2. Managed <DataDir>/bin directory
-	if s.dataDir != "" {
-		candidates = append(candidates, filepath.Join(s.BinDir(), fileName))
 	}
 
 	// 3. Windows WinGet Links directory (available immediately without shell restart)
@@ -141,29 +157,68 @@ func (s *MediaToolService) EnsureYtDlp(ctx context.Context) (string, error) {
 	if existing := s.FindYtDlp(); existing != "" {
 		return existing, nil
 	}
+	return s.downloadOrUpdateYtDlp(ctx, false)
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// UpdateYtDlp checks whether a newer official yt-dlp release exists and updates the
+// managed binary only when needed (avoiding slow redundant 18 MB downloads).
+func (s *MediaToolService) UpdateYtDlp(ctx context.Context) (string, error) {
+	return s.downloadOrUpdateYtDlp(ctx, true)
+}
 
-	// Double-check after acquiring lock in case another goroutine finished downloading
-	if existing := s.FindYtDlp(); existing != "" {
-		return existing, nil
-	}
-
+func (s *MediaToolService) downloadOrUpdateYtDlp(ctx context.Context, forceCheck bool) (string, error) {
 	downloadURL, fileName, err := ytDlpReleaseAsset()
 	if err != nil {
-		s.lastError = err.Error()
 		return "", err
 	}
 
-	if err := os.MkdirAll(s.BinDir(), 0o755); err != nil {
-		s.lastError = err.Error()
-		return "", fmt.Errorf("create media bin dir: %w", err)
+	// Acquire lock ONLY to check/set downloading state — never hold s.mu across network I/O
+	// so Status() and Options UI remain instant and never deadlock.
+	s.mu.Lock()
+	if s.downloading {
+		s.mu.Unlock()
+		return s.FindYtDlp(), fmt.Errorf("yt-dlp update is already in progress")
 	}
-
+	if !forceCheck {
+		if existing := s.FindYtDlp(); existing != "" {
+			s.mu.Unlock()
+			return existing, nil
+		}
+	}
 	s.downloading = true
 	s.lastError = ""
-	s.emitStatusLocked()
+	s.mu.Unlock()
+	s.emitStatus()
+
+	finish := func(dlErr error) {
+		s.mu.Lock()
+		s.downloading = false
+		if dlErr != nil {
+			s.lastError = dlErr.Error()
+		} else {
+			s.lastError = ""
+		}
+		s.mu.Unlock()
+		s.emitStatus()
+	}
+
+	// Fast version check when updating an existing yt-dlp: if already on latest tag, return in ~1s.
+	if forceCheck {
+		if existing := s.FindYtDlp(); existing != "" {
+			if localVer := s.localYtDlpVersion(ctx, existing); localVer != "" {
+				if latestTag, tagErr := s.fetchLatestYtDlpTag(ctx); tagErr == nil && latestTag != "" && strings.EqualFold(localVer, latestTag) {
+					finish(nil)
+					return existing, nil
+				}
+			}
+		}
+	}
+
+	if err := os.MkdirAll(s.BinDir(), 0o755); err != nil {
+		wrapped := fmt.Errorf("create media bin dir: %w", err)
+		finish(wrapped)
+		return "", wrapped
+	}
 
 	destPath := filepath.Join(s.BinDir(), fileName)
 	tmpPath := destPath + ".tmp"
@@ -182,78 +237,59 @@ func (s *MediaToolService) EnsureYtDlp(ctx context.Context) (string, error) {
 	}
 	if dlErr != nil {
 		_ = os.Remove(tmpPath)
-		s.downloading = false
-		s.lastError = dlErr.Error()
-		s.emitStatusLocked()
+		finish(dlErr)
 		return "", dlErr
 	}
 
-	s.downloading = false
-	s.lastError = ""
-	s.emitStatusLocked()
+	finish(nil)
 	return destPath, nil
 }
 
-// UpdateYtDlp forces a fresh download/update of the managed yt-dlp binary.
-func (s *MediaToolService) UpdateYtDlp(ctx context.Context) (string, error) {
-	downloadURL, fileName, err := ytDlpReleaseAsset()
+func (s *MediaToolService) localYtDlpVersion(ctx context.Context, bin string) string {
+	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(vCtx, bin, "--version")
+	cmd.WaitDelay = 1 * time.Second
+	hideConsoleWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (s *MediaToolService) fetchLatestYtDlpTag(ctx context.Context) (string, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	checkClient := &http.Client{
+		Transport: s.client.Transport,
+		Timeout:   12 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(checkCtx, http.MethodHead, "https://github.com/yt-dlp/yt-dlp/releases/latest", nil)
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := os.MkdirAll(s.BinDir(), 0o755); err != nil {
+	req.Header.Set("User-Agent", "NGUN-X/1.0")
+	resp, err := checkClient.Do(req)
+	if err != nil {
 		return "", err
 	}
-	s.downloading = true
-	s.lastError = ""
-	s.emitStatusLocked()
-
-	destPath := filepath.Join(s.BinDir(), fileName)
-	tmpPath := destPath + ".tmp"
-
-	if err := s.downloadBinary(ctx, downloadURL, tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		s.downloading = false
-		s.lastError = err.Error()
-		s.emitStatusLocked()
-		return "", err
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if idx := strings.LastIndex(loc, "/tag/"); idx >= 0 {
+		return strings.TrimSpace(loc[idx+5:]), nil
 	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpPath, 0o755)
-	}
-	if _, err := os.Stat(destPath); err == nil {
-		_ = os.Remove(destPath)
-	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		s.downloading = false
-		s.lastError = err.Error()
-		s.emitStatusLocked()
-		return "", err
-	}
-
-	s.downloading = false
-	s.lastError = ""
-	s.emitStatusLocked()
-	return destPath, nil
+	return "", fmt.Errorf("latest tag not found (HTTP %d)", resp.StatusCode)
 }
 
-func (s *MediaToolService) emitStatusLocked() {
+func (s *MediaToolService) emitStatus() {
 	if s.events == nil {
 		return
 	}
-	ytPath := s.FindYtDlp()
-	ffPath := s.FindFFmpeg()
-	s.events.Emit("mediatool:status", MediaToolStatus{
-		YtDlpReady:       ytPath != "",
-		YtDlpPath:        ytPath,
-		YtDlpDownloading: s.downloading,
-		FFmpegReady:      ffPath != "",
-		FFmpegPath:       ffPath,
-		LastError:        s.lastError,
-	})
+	s.events.Emit("mediatool:status", s.Status())
 }
 
 func (s *MediaToolService) downloadBinary(ctx context.Context, url, destPath string) error {

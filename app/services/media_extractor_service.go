@@ -2,13 +2,16 @@ package services
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -98,20 +101,21 @@ func (s *MediaExtractorService) ExtractYouTube(ctx context.Context, rawURL, vide
 }
 
 // ExtractYouTubeFast performs a low-latency YouTube metadata/format detection for UI popups.
-// It queries the InnerTube API first (parallel profiles, short timeout) and only falls back to
-// yt-dlp when InnerTube fails. Stream URLs returned here are for preview/selection only;
-// downloads are always re-resolved through yt-dlp (see DownloadEngineService.runTask).
+// It races the InnerTube API and the YouTube watch page HTML (ytInitialPlayerResponse) in parallel
+// so weak/flaky networks still detect all resolutions in ~1-3s, and only falls back to yt-dlp
+// when both fail. Stream URLs returned here are for preview/selection; downloads are resolved
+// through yt-dlp (see DownloadEngineService.AddDownload / runTask).
 func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
-	info, err := s.extractYouTubeInnerTube(ctx, rawURL, videoID, cookies)
+	info, err := s.extractYouTubeFastParallel(ctx, rawURL, videoID, cookies)
 	if err == nil && info != nil && len(info.Formats) > 0 {
 		return info, nil
 	}
 	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
 	// Fast path: only use an already-installed yt-dlp so probing never blocks on binary provisioning
 	// (startup warms yt-dlp asynchronously via MediaToolService.EnsureYtDlpAsync).
-	if ytInfo, ytErr := s.extractViaYtDlpWithProvision(ctx, cleanWatchURL, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
+	if ytInfo, ytErr := s.extractViaYtDlpWithOptions(ctx, cleanWatchURL, cookies, false); ytErr == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 		return ytInfo, nil
-	} else if err == nil {
+	} else if ytErr != nil && (err == nil || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")) {
 		err = ytErr
 	}
 	if err != nil {
@@ -120,13 +124,51 @@ func (s *MediaExtractorService) ExtractYouTubeFast(ctx context.Context, rawURL, 
 	return nil, fmt.Errorf("no downloadable streams found for YouTube video %s", videoID)
 }
 
+func (s *MediaExtractorService) extractYouTubeFastParallel(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	subCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+	defer cancel()
+
+	type fastRes struct {
+		info *models.MediaInfo
+		err  error
+	}
+	ch := make(chan fastRes, 2)
+	go func() {
+		info, err := s.extractYouTubeInnerTube(subCtx, rawURL, videoID, cookies)
+		ch <- fastRes{info: info, err: err}
+	}()
+	go func() {
+		info, err := s.extractYouTubeWatchHTML(subCtx, rawURL, videoID, cookies)
+		ch <- fastRes{info: info, err: err}
+	}()
+
+	var lastErr error
+	for i := 0; i < 2; i++ {
+		select {
+		case <-subCtx.Done():
+			if lastErr == nil {
+				lastErr = subCtx.Err()
+			}
+			return nil, lastErr
+		case res := <-ch:
+			if res.err == nil && res.info != nil && len(res.info.Formats) > 0 {
+				return res.info, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+		}
+	}
+	return nil, lastErr
+}
+
 // ExtractYouTubeMode resolves YouTube streams.
 // preferYtDlp=true is strict: it ONLY returns yt-dlp-resolved stream URLs (safe for Range/resume)
 // and never silently falls back to InnerTube URLs that fail with HTTP 403 on mid-file chunks.
 func (s *MediaExtractorService) ExtractYouTubeMode(ctx context.Context, rawURL, videoID, cookies string, preferYtDlp bool) (*models.MediaInfo, error) {
 	cleanWatchURL := "https://www.youtube.com/watch?v=" + videoID
 	if preferYtDlp {
-		ytInfo, err := s.extractViaYtDlp(ctx, cleanWatchURL)
+		ytInfo, err := s.extractViaYtDlpWithCookies(ctx, cleanWatchURL, cookies)
 		if err == nil && ytInfo != nil && len(ytInfo.Formats) > 0 {
 			return ytInfo, nil
 		}
@@ -197,7 +239,7 @@ func (s *MediaExtractorService) extractYouTubeInnerTube(ctx context.Context, raw
 		},
 	}
 
-	subCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	subCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	type ytResult struct {
@@ -329,6 +371,134 @@ func (s *MediaExtractorService) fetchInnerTube(
 		return nil, fmt.Errorf("YouTube video unavailable: %s", reason)
 	}
 
+	hasFFmpeg := s.mp4Muxer != nil && s.mp4Muxer.HasFFmpeg()
+	return buildYouTubeMediaInfoFromPlayerResponseWithOptions(rawURL, videoID, userAgent, "youtube-innertube", false, hasFFmpeg, &parsed)
+}
+
+// extractYouTubeWatchHTML fetches the YouTube watch page (same single HTTP GET the browser uses)
+// and parses embedded ytInitialPlayerResponse JSON for ultra-reliable resolution detection on slow
+// or bot-checked networks where InnerTube mobile clients fail or time out.
+func (s *MediaExtractorService) extractYouTubeWatchHTML(ctx context.Context, rawURL, videoID, cookies string) (*models.MediaInfo, error) {
+	watchURL := "https://www.youtube.com/watch?v=" + videoID + "&hl=en"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, watchURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	req.Header.Set("User-Agent", desktopUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "gzip")
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("YouTube watch page HTTP %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			return nil, gzErr
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	rawHTML, err := io.ReadAll(io.LimitReader(reader, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	parsed, err := parseYTInitialPlayerResponse(string(rawHTML))
+	if err != nil {
+		return nil, err
+	}
+	if parsed.PlayabilityStatus.Status != "" && parsed.PlayabilityStatus.Status != "OK" {
+		reason := parsed.PlayabilityStatus.Reason
+		if reason == "" {
+			reason = parsed.PlayabilityStatus.Status
+		}
+		return nil, fmt.Errorf("YouTube video unavailable: %s", reason)
+	}
+
+	canonicalURL := "https://www.youtube.com/watch?v=" + videoID
+	hasFFmpeg := s.mp4Muxer != nil && s.mp4Muxer.HasFFmpeg()
+	return buildYouTubeMediaInfoFromPlayerResponseWithOptions(canonicalURL, videoID, desktopUA, "youtube-html", true, hasFFmpeg, parsed)
+}
+
+func parseYTInitialPlayerResponse(htmlText string) (*innerTubeResponse, error) {
+	markers := []string{
+		"var ytInitialPlayerResponse = ",
+		"window[\"ytInitialPlayerResponse\"] = ",
+		"ytInitialPlayerResponse = ",
+	}
+	startIdx := -1
+	for _, m := range markers {
+		if idx := strings.Index(htmlText, m); idx >= 0 {
+			startIdx = idx + len(m)
+			break
+		}
+	}
+	if startIdx < 0 {
+		return nil, fmt.Errorf("ytInitialPlayerResponse not found in watch HTML")
+	}
+	rest := strings.TrimLeft(htmlText[startIdx:], " \t\r\n")
+	if !strings.HasPrefix(rest, "{") {
+		return nil, fmt.Errorf("invalid ytInitialPlayerResponse JSON prefix")
+	}
+	var parsed innerTubeResponse
+	dec := json.NewDecoder(strings.NewReader(rest))
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("decode ytInitialPlayerResponse: %w", err)
+	}
+	return &parsed, nil
+}
+
+func isBetterYTQualityCandidate(curFPS, oldFPS float64, curBitrate, oldBitrate float64, curSize, oldSize int64) bool {
+	if curFPS != oldFPS {
+		return curFPS > oldFPS
+	}
+	if curBitrate != oldBitrate {
+		return curBitrate > oldBitrate
+	}
+	return curSize > oldSize
+}
+
+func buildYouTubeMediaInfoFromPlayerResponse(
+	rawURL, videoID, userAgent, extractor string,
+	allowPreviewPlaceholder bool,
+	parsed *innerTubeResponse,
+) (*models.MediaInfo, error) {
+	return buildYouTubeMediaInfoFromPlayerResponseWithOptions(rawURL, videoID, userAgent, extractor, allowPreviewPlaceholder, false, parsed)
+}
+
+func buildYouTubeMediaInfoFromPlayerResponseWithOptions(
+	rawURL, videoID, userAgent, extractor string,
+	allowPreviewPlaceholder, includeVP9 bool,
+	parsed *innerTubeResponse,
+) (*models.MediaInfo, error) {
+	if parsed == nil {
+		return nil, fmt.Errorf("empty YouTube player response")
+	}
+	previewStreamURL := func(f innerTubeFormat) string {
+		if f.URL != "" {
+			return f.URL
+		}
+		if allowPreviewPlaceholder && f.Itag > 0 {
+			return fmt.Sprintf("https://www.youtube.com/watch?v=%s&itag=%d", videoID, f.Itag)
+		}
+		return ""
+	}
+
 	title := strings.TrimSpace(parsed.VideoDetails.Title)
 	if title == "" {
 		title = "youtube_" + videoID
@@ -341,12 +511,12 @@ func (s *MediaExtractorService) fetchInnerTube(
 		thumb = parsed.VideoDetails.Thumbnail.Thumbnails[n-1].URL
 	}
 
-	// Find best AAC audio/mp4 stream (for pairing with adaptive MP4 video streams)
+	// Find best stereo AAC audio/mp4 stream (for pairing with adaptive video streams; prefer itag 140 over low-bitrate/DRC)
 	var bestMP4Audio *innerTubeFormat
 	var audioTracks []innerTubeFormat
 	for i := range parsed.StreamingData.AdaptiveFormats {
 		f := parsed.StreamingData.AdaptiveFormats[i]
-		if f.URL == "" {
+		if previewStreamURL(f) == "" {
 			continue
 		}
 		mimeLower := strings.ToLower(f.MimeType)
@@ -361,11 +531,18 @@ func (s *MediaExtractorService) fetchInnerTube(
 		}
 	}
 
-	formats := make([]models.MediaFormat, 0, 16)
+	var audioURL string
+	var audioSize int64
+	if bestMP4Audio != nil {
+		audioURL = previewStreamURL(*bestMP4Audio)
+		audioSize, _ = strconv.ParseInt(bestMP4Audio.ContentLength, 10, 64)
+	}
 
-	// 1. Progressive combined streams (if returned by YouTube)
+	// 1. Progressive combined streams (kept after adaptive high-bitrate streams of the same resolution)
+	progressiveByHeight := make(map[int][]models.MediaFormat)
 	for _, f := range parsed.StreamingData.Formats {
-		if f.URL == "" {
+		u := previewStreamURL(f)
+		if u == "" {
 			continue
 		}
 		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
@@ -373,13 +550,13 @@ func (s *MediaExtractorService) fetchInnerTube(
 		if q == "" && f.Height > 0 {
 			q = fmt.Sprintf("%dp", f.Height)
 		}
-		formats = append(formats, models.MediaFormat{
+		progressiveByHeight[f.Height] = append(progressiveByHeight[f.Height], models.MediaFormat{
 			ID:            fmt.Sprintf("prog-%d", f.Itag),
 			Label:         fmt.Sprintf("%s MP4 (Direct Video + Audio)", q),
 			Quality:       q,
 			Container:     "mp4",
 			VideoCodec:    extractCodec(f.MimeType),
-			URL:           f.URL,
+			URL:           u,
 			FileSize:      sz,
 			HasVideo:      true,
 			HasAudio:      true,
@@ -391,51 +568,61 @@ func (s *MediaExtractorService) fetchInnerTube(
 		})
 	}
 
-	// 2. Adaptive MP4 video tracks paired with best AAC audio (pure-Go fMP4 muxed!)
-	// Group by height so we pick the most compatible codec per resolution (prefer H.264 avc1)
-	byHeight := make(map[int]innerTubeFormat)
+	// 2. Adaptive video tracks per resolution: track best VP9 (when ffmpeg is available), H.264 (avc1), and AV1 (av01)
+	vp9ByHeight := make(map[int]innerTubeFormat)
+	h264ByHeight := make(map[int]innerTubeFormat)
+	av1ByHeight := make(map[int]innerTubeFormat)
+	allHeightSet := make(map[int]bool)
+	for h := range progressiveByHeight {
+		allHeightSet[h] = true
+	}
+
 	for _, f := range parsed.StreamingData.AdaptiveFormats {
-		if f.URL == "" || f.Height <= 0 {
+		if previewStreamURL(f) == "" || f.Height <= 0 {
 			continue
 		}
 		mimeLower := strings.ToLower(f.MimeType)
-		if !strings.HasPrefix(mimeLower, "video/mp4") {
-			continue
-		}
-		existing, ok := byHeight[f.Height]
-		if !ok {
-			byHeight[f.Height] = f
-			continue
-		}
-		// Prefer H.264 (avc1) over AV1 (av01) for universal desktop/mobile playback
-		curIsAVC := strings.Contains(mimeLower, "avc1")
-		oldIsAVC := strings.Contains(strings.ToLower(existing.MimeType), "avc1")
-		if curIsAVC && !oldIsAVC {
-			byHeight[f.Height] = f
-		} else if curIsAVC == oldIsAVC && f.FPS > existing.FPS {
-			byHeight[f.Height] = f
+		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
+		switch {
+		case includeVP9 && (strings.HasPrefix(mimeLower, "video/webm") || strings.Contains(mimeLower, "vp9") || strings.Contains(mimeLower, "vp09")):
+			prev, ok := vp9ByHeight[f.Height]
+			prevSz, _ := strconv.ParseInt(prev.ContentLength, 10, 64)
+			if !ok || isBetterYTQualityCandidate(float64(f.FPS), float64(prev.FPS), float64(f.Bitrate), float64(prev.Bitrate), sz, prevSz) {
+				vp9ByHeight[f.Height] = f
+				allHeightSet[f.Height] = true
+			}
+		case strings.HasPrefix(mimeLower, "video/mp4") && strings.Contains(mimeLower, "avc1"):
+			prev, ok := h264ByHeight[f.Height]
+			prevSz, _ := strconv.ParseInt(prev.ContentLength, 10, 64)
+			if !ok || isBetterYTQualityCandidate(float64(f.FPS), float64(prev.FPS), float64(f.Bitrate), float64(prev.Bitrate), sz, prevSz) {
+				h264ByHeight[f.Height] = f
+				allHeightSet[f.Height] = true
+			}
+		case strings.HasPrefix(mimeLower, "video/mp4") && strings.Contains(mimeLower, "av01"):
+			prev, ok := av1ByHeight[f.Height]
+			prevSz, _ := strconv.ParseInt(prev.ContentLength, 10, 64)
+			if !ok || isBetterYTQualityCandidate(float64(f.FPS), float64(prev.FPS), float64(f.Bitrate), float64(prev.Bitrate), sz, prevSz) {
+				av1ByHeight[f.Height] = f
+				allHeightSet[f.Height] = true
+			}
 		}
 	}
 
-	heights := make([]int, 0, len(byHeight))
-	for h := range byHeight {
+	heights := make([]int, 0, len(allHeightSet))
+	for h := range allHeightSet {
 		heights = append(heights, h)
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(heights)))
 
-	var audioURL string
-	var audioSize int64
-	if bestMP4Audio != nil {
-		audioURL = bestMP4Audio.URL
-		audioSize, _ = strconv.ParseInt(bestMP4Audio.ContentLength, 10, 64)
-	}
-
-	for _, h := range heights {
-		f := byHeight[h]
+	formats := make([]models.MediaFormat, 0, len(heights)*2+6)
+	appendAdaptive := func(idPrefix string, f innerTubeFormat) {
 		sz, _ := strconv.ParseInt(f.ContentLength, 10, 64)
 		q := f.QualityLabel
 		if q == "" {
-			q = fmt.Sprintf("%dp", h)
+			q = fmt.Sprintf("%dp", f.Height)
+			if f.FPS >= 50 {
+				q = fmt.Sprintf("%dp%d", f.Height, f.FPS)
+			}
 		}
 		codec := shortVideoCodec(f.MimeType)
 		hasAudio := audioURL != ""
@@ -447,13 +634,13 @@ func (s *MediaExtractorService) fetchInnerTube(
 		}
 
 		formats = append(formats, models.MediaFormat{
-			ID:            fmt.Sprintf("mp4-%d", f.Itag),
+			ID:            fmt.Sprintf("%s-%d", idPrefix, f.Itag),
 			Label:         label,
 			Quality:       q,
 			Container:     "mp4",
 			VideoCodec:    codec,
 			AudioCodec:    "AAC",
-			URL:           f.URL,
+			URL:           previewStreamURL(f),
 			AudioURL:      audioURL,
 			FileSize:      sz,
 			AudioSize:     audioSize,
@@ -465,6 +652,27 @@ func (s *MediaExtractorService) fetchInnerTube(
 			UserAgent:     userAgent,
 			Referer:       rawURL,
 		})
+	}
+
+	for _, h := range heights {
+		hasVP9 := false
+		hasH264 := false
+		if vf, ok := vp9ByHeight[h]; ok {
+			appendAdaptive("vp9", vf)
+			hasVP9 = true
+		}
+		if hf, ok := h264ByHeight[h]; ok {
+			appendAdaptive("mp4", hf)
+			hasH264 = true
+		}
+		if !hasVP9 && !hasH264 {
+			if af, ok := av1ByHeight[h]; ok {
+				appendAdaptive("mp4", af)
+			}
+		}
+		if progs := progressiveByHeight[h]; len(progs) > 0 {
+			formats = append(formats, progs...)
+		}
 	}
 
 	// 3. Audio-only tracks (M4A / WebM)
@@ -494,7 +702,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 			Quality:       fmt.Sprintf("%d kbps", kbps),
 			Container:     ext,
 			AudioCodec:    codec,
-			URL:           a.URL,
+			URL:           previewStreamURL(a),
 			FileSize:      sz,
 			HasVideo:      false,
 			HasAudio:      true,
@@ -517,7 +725,7 @@ func (s *MediaExtractorService) fetchInnerTube(
 		DurationSeconds: durSec,
 		ThumbnailURL:    thumb,
 		SourceURL:       rawURL,
-		Extractor:       "youtube-innertube",
+		Extractor:       extractor,
 		Formats:         formats,
 	}, nil
 }
@@ -703,10 +911,18 @@ func (s *MediaExtractorService) findOrProvisionYtDlp(ctx context.Context) string
 
 // extractViaYtDlp invokes yt-dlp (auto-provisioning it if missing) to support YouTube + 1000+ video sites.
 func (s *MediaExtractorService) extractViaYtDlp(ctx context.Context, rawURL string) (*models.MediaInfo, error) {
-	return s.extractViaYtDlpWithProvision(ctx, rawURL, true)
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, "", true)
+}
+
+func (s *MediaExtractorService) extractViaYtDlpWithCookies(ctx context.Context, rawURL, cookies string) (*models.MediaInfo, error) {
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, cookies, true)
 }
 
 func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context, rawURL string, provision bool) (*models.MediaInfo, error) {
+	return s.extractViaYtDlpWithOptions(ctx, rawURL, "", provision)
+}
+
+func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, rawURL, cookies string, provision bool) (*models.MediaInfo, error) {
 	bin := ""
 	if provision {
 		bin = s.findOrProvisionYtDlp(ctx)
@@ -717,21 +933,132 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		return nil, fmt.Errorf("yt-dlp not available")
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	cookieFile := ""
+	if strings.TrimSpace(cookies) != "" {
+		if path, err := writeNetscapeCookiesFile(rawURL, cookies); err == nil && path != "" {
+			cookieFile = path
+			defer func() { _ = os.Remove(cookieFile) }()
+		}
+	}
 
-	// Use -4 (--force-ipv4) to avoid 20s+ IPv6 stalls on dual-stack ISP networks
-	cmd := exec.CommandContext(cmdCtx, bin, "-4", "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
-	hideConsoleWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		// Fallback without -4 for IPv6-only networks
-		cmd2 := exec.CommandContext(cmdCtx, bin, "--dump-single-json", "--no-playlist", "--no-warnings", rawURL)
-		hideConsoleWindow(cmd2)
-		out, err = cmd2.Output()
+	runOnce := func(timeout time.Duration, extraArgs ...string) ([]byte, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		args := append([]string{}, extraArgs...)
+		args = append(args, "--socket-timeout", "20", "--extractor-retries", "2", "--dump-single-json", "--no-playlist", "--no-warnings")
+		if cookieFile != "" {
+			args = append(args, "--cookies", cookieFile)
+		}
+		args = append(args, rawURL)
+
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(cmdCtx, bin, args...)
+		cmd.WaitDelay = 2 * time.Second
+		hideConsoleWindow(cmd)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil && stdout.Len() > 0 {
+			return stdout.Bytes(), nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		detail := conciseYtDlpError(stderr.String())
+		if cmdCtx.Err() != nil {
+			if detail != "" {
+				return nil, fmt.Errorf("%w (%s)", cmdCtx.Err(), detail)
+			}
+			return nil, cmdCtx.Err()
+		}
+		if detail != "" {
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s", err, detail)
+			}
+			return nil, fmt.Errorf("%s", detail)
+		}
 		if err != nil {
 			return nil, err
 		}
+		return nil, fmt.Errorf("yt-dlp produced empty output")
+	}
+
+	_, isYTURL := s.IsYouTubeURL(rawURL)
+	ipFlag := probePreferredIPFlag(ctx, rawURL)
+	withIP := func(flag string, extra ...string) []string {
+		if flag == "" {
+			return extra
+		}
+		return append([]string{flag}, extra...)
+	}
+
+	// Attempt 1: Use detected working IP family (avoids 20-60s stalls when IPv4 or IPv6 is blackholed).
+	// For YouTube, tv_samsung returns full MP4+M4A Range-capable streams ~40% faster when accepted.
+	var out []byte
+	var err error
+	if isYTURL {
+		out, err = runOnce(35*time.Second, withIP(ipFlag, "--extractor-args", "youtube:player_client=tv_samsung")...)
+	} else {
+		out, err = runOnce(40*time.Second, withIP(ipFlag)...)
+	}
+	if err != nil && ctx.Err() == nil {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "not a bot") || strings.Contains(lowerErr, "sign in") {
+			// Current IP exit was bot-checked (common on shared VPN/WARP IPv4); try IPv6 cleanly.
+			altFlag := "-6"
+			if ipFlag == "-6" {
+				altFlag = "-4"
+			}
+			if isYTURL {
+				if outAlt, errAlt := runOnce(30*time.Second, altFlag, "--extractor-args", "youtube:player_client=tv_samsung"); errAlt == nil {
+					out, err = outAlt, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+			if err != nil {
+				if outAlt, errAlt := runOnce(35*time.Second, altFlag); errAlt == nil {
+					out, err = outAlt, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		} else {
+			// For YouTube, fall back to yt-dlp default clients on the same working IP family
+			// (handles videos where tv_samsung returns "The page needs to be reloaded").
+			if isYTURL {
+				if outDef, errDef := runOnce(35*time.Second, withIP(ipFlag)...); errDef == nil {
+					out, err = outDef, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				} else {
+					err = errDef
+				}
+			}
+			if err != nil {
+				// Last fallback: try the alternate IP family in case routing changed mid-request.
+				altFlag := "-4"
+				if ipFlag == "-4" {
+					altFlag = "-6"
+				}
+				if outAlt, errAlt := runOnce(30*time.Second, altFlag); errAlt == nil {
+					out, err = outAlt, nil
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				} else if strings.Contains(strings.ToLower(errAlt.Error()), "not a bot") && altFlag == "-4" {
+					if out6, err6 := runOnce(30*time.Second, "-6"); err6 == nil {
+						out, err = out6, nil
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	type ytdlpFmt struct {
@@ -739,6 +1066,9 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		URL        string            `json:"url"`
 		Ext        string            `json:"ext"`
 		Height     int               `json:"height"`
+		FPS        float64           `json:"fps"`
+		TBR        float64           `json:"tbr"`
+		VBR        float64           `json:"vbr"`
 		ABR        float64           `json:"abr"`
 		VCodec     string            `json:"vcodec"`
 		ACodec     string            `json:"acodec"`
@@ -765,7 +1095,7 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		safeTitle = "video"
 	}
 
-	// Find best M4A/AAC audio stream for pairing with adaptive MP4 video streams
+	// Find best non-DRC stereo M4A/AAC audio stream (itag 140 preferred over DRC/low-bitrate)
 	var bestAudio *ytdlpFmt
 	for i := range doc.Formats {
 		f := &doc.Formats[i]
@@ -775,11 +1105,17 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		explicitNoV := strings.EqualFold(f.VCodec, "none")
 		hasA := f.ACodec != "" && !strings.EqualFold(f.ACodec, "none")
 		if explicitNoV && hasA && (f.Ext == "m4a" || strings.HasPrefix(f.ACodec, "mp4a")) {
-			if bestAudio == nil || f.ABR > bestAudio.ABR {
+			isDRC := strings.Contains(strings.ToLower(f.FormatID), "drc")
+			bestDRC := bestAudio != nil && strings.Contains(strings.ToLower(bestAudio.FormatID), "drc")
+			if bestAudio == nil ||
+				(f.FormatID == "140" && bestAudio.FormatID != "140") ||
+				(bestAudio.FormatID != "140" && ((!isDRC && bestDRC) || (isDRC == bestDRC && f.ABR > bestAudio.ABR))) {
 				bestAudio = f
 			}
 		}
 	}
+
+	hasFFmpeg := s.mp4Muxer != nil && s.mp4Muxer.HasFFmpeg()
 
 	type scoredFormat struct {
 		fmt    models.MediaFormat
@@ -788,7 +1124,23 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 	}
 	progressiveVideos := make([]scoredFormat, 0)
 	audioOnlyFormats := make([]models.MediaFormat, 0)
-	byHeight := make(map[int]ytdlpFmt)
+	vp9ByHeight := make(map[int]ytdlpFmt)
+	h264ByHeight := make(map[int]ytdlpFmt)
+	av1ByHeight := make(map[int]ytdlpFmt)
+	heightSet := make(map[int]bool)
+
+	fmtBitrate := func(f ytdlpFmt) float64 {
+		if f.VBR > 0 {
+			return f.VBR
+		}
+		return f.TBR
+	}
+	fmtSize := func(f ytdlpFmt) int64 {
+		if f.Filesize > 0 {
+			return f.Filesize
+		}
+		return f.FilesizeAp
+	}
 
 	for _, f := range doc.Formats {
 		if f.URL == "" || strings.Contains(f.Protocol, "m3u8") || f.Ext == "mhtml" {
@@ -807,10 +1159,7 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 			continue
 		}
 
-		sz := f.Filesize
-		if sz <= 0 {
-			sz = f.FilesizeAp
-		}
+		sz := fmtSize(f)
 		ua, ref := "", ""
 		if f.Headers != nil {
 			ua = f.Headers["User-Agent"]
@@ -861,12 +1210,27 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 					Referer:       ref,
 				},
 			})
-		} else if hasV && !hasA && f.Ext == "mp4" && f.Height > 0 {
-			existing, ok := byHeight[f.Height]
-			curAVC := strings.HasPrefix(strings.ToLower(f.VCodec), "avc")
-			oldAVC := strings.HasPrefix(strings.ToLower(existing.VCodec), "avc")
-			if !ok || (curAVC && !oldAVC) {
-				byHeight[f.Height] = f
+		} else if hasV && !hasA && f.Height > 0 {
+			vcLower := strings.ToLower(f.VCodec)
+			switch {
+			case hasFFmpeg && (strings.Contains(vcLower, "vp9") || strings.Contains(vcLower, "vp09")):
+				prev, ok := vp9ByHeight[f.Height]
+				if !ok || isBetterYTQualityCandidate(f.FPS, prev.FPS, fmtBitrate(f), fmtBitrate(prev), sz, fmtSize(prev)) {
+					vp9ByHeight[f.Height] = f
+					heightSet[f.Height] = true
+				}
+			case extLower == "mp4" && (strings.HasPrefix(vcLower, "avc") || strings.Contains(vcLower, "h264") || vcLower == ""):
+				prev, ok := h264ByHeight[f.Height]
+				if !ok || isBetterYTQualityCandidate(f.FPS, prev.FPS, fmtBitrate(f), fmtBitrate(prev), sz, fmtSize(prev)) {
+					h264ByHeight[f.Height] = f
+					heightSet[f.Height] = true
+				}
+			case extLower == "mp4" && (strings.Contains(vcLower, "av01") || vcLower == "av1"):
+				prev, ok := av1ByHeight[f.Height]
+				if !ok || isBetterYTQualityCandidate(f.FPS, prev.FPS, fmtBitrate(f), fmtBitrate(prev), sz, fmtSize(prev)) {
+					av1ByHeight[f.Height] = f
+					heightSet[f.Height] = true
+				}
 			}
 		} else if !hasV && hasA && (f.Ext == "m4a" || f.Ext == "mp3" || f.Ext == "webm") {
 			q := fmt.Sprintf("%d kbps", int(f.ABR))
@@ -895,33 +1259,21 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		return !progressiveVideos[i].isAV1 && progressiveVideos[j].isAV1
 	})
 
-	heights := make([]int, 0, len(byHeight))
-	for h := range byHeight {
+	heights := make([]int, 0, len(heightSet))
+	for h := range heightSet {
 		heights = append(heights, h)
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(heights)))
 
-	// Separate audio-only formats so Video+Audio formats appear first in UI
-	videoFormats := make([]models.MediaFormat, 0, len(progressiveVideos)+len(heights))
-	for _, sf := range progressiveVideos {
-		videoFormats = append(videoFormats, sf.fmt)
-	}
-	formats := make([]models.MediaFormat, 0, len(videoFormats)+len(audioOnlyFormats))
+	videoFormats := make([]models.MediaFormat, 0, len(progressiveVideos)+len(heights)*2)
 
-	for _, h := range heights {
-		f := byHeight[h]
-		sz := f.Filesize
-		if sz <= 0 {
-			sz = f.FilesizeAp
-		}
+	appendYtAdaptive := func(idPrefix, codecLabel string, f ytdlpFmt) {
+		sz := fmtSize(f)
 		var aURL string
 		var aSize int64
 		if bestAudio != nil {
 			aURL = bestAudio.URL
-			aSize = bestAudio.Filesize
-			if aSize <= 0 {
-				aSize = bestAudio.FilesizeAp
-			}
+			aSize = fmtSize(*bestAudio)
 		}
 		ua, ref := "", rawURL
 		if f.Headers != nil {
@@ -930,16 +1282,27 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 				ref = r
 			}
 		}
-		q := fmt.Sprintf("%dp", h)
-		label := fmt.Sprintf("%s MP4 (Video + Audio)", q)
+		q := fmt.Sprintf("%dp", f.Height)
+		if f.FPS >= 50 {
+			q = fmt.Sprintf("%dp%d", f.Height, int(f.FPS+0.5))
+		}
+		label := fmt.Sprintf("%s MP4 • %s (Video + Audio)", q, codecLabel)
+		if codecLabel == "" {
+			label = fmt.Sprintf("%s MP4 (Video + Audio)", q)
+		}
 		if aURL == "" {
-			label = fmt.Sprintf("%s MP4 (Video Only)", q)
+			label = fmt.Sprintf("%s MP4 • %s (Video Only)", q, codecLabel)
+			if codecLabel == "" {
+				label = fmt.Sprintf("%s MP4 (Video Only)", q)
+			}
 		}
 		videoFormats = append(videoFormats, models.MediaFormat{
-			ID:            "ytdlp-mp4-" + f.FormatID,
+			ID:            idPrefix + f.FormatID,
 			Label:         label,
 			Quality:       q,
 			Container:     "mp4",
+			VideoCodec:    codecLabel,
+			AudioCodec:    "AAC",
 			URL:           f.URL,
 			AudioURL:      aURL,
 			FileSize:      sz,
@@ -954,7 +1317,40 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 		})
 	}
 
-	formats = append(videoFormats, audioOnlyFormats...)
+	// Emit adaptive high-quality streams (VP9 first when FFmpeg is present, then H.264) ordered by resolution descending,
+	// interleaving progressive formats at matching or lower heights AFTER adaptive HD streams so PickBestFormat chooses sharp adaptive streams.
+	progIdx := 0
+	for _, h := range heights {
+		for progIdx < len(progressiveVideos) && progressiveVideos[progIdx].height > h {
+			videoFormats = append(videoFormats, progressiveVideos[progIdx].fmt)
+			progIdx++
+		}
+		hasVP9 := false
+		hasH264 := false
+		if vf, ok := vp9ByHeight[h]; ok {
+			appendYtAdaptive("ytdlp-vp9-", "VP9", vf)
+			hasVP9 = true
+		}
+		if hf, ok := h264ByHeight[h]; ok {
+			appendYtAdaptive("ytdlp-mp4-", "H.264", hf)
+			hasH264 = true
+		}
+		if !hasVP9 && !hasH264 {
+			if af, ok := av1ByHeight[h]; ok {
+				appendYtAdaptive("ytdlp-mp4-", "AV1", af)
+			}
+		}
+		for progIdx < len(progressiveVideos) && progressiveVideos[progIdx].height == h {
+			videoFormats = append(videoFormats, progressiveVideos[progIdx].fmt)
+			progIdx++
+		}
+	}
+	for progIdx < len(progressiveVideos) {
+		videoFormats = append(videoFormats, progressiveVideos[progIdx].fmt)
+		progIdx++
+	}
+
+	formats := append(videoFormats, audioOnlyFormats...)
 
 	if len(formats) == 0 {
 		return nil, fmt.Errorf("yt-dlp returned no direct formats")
@@ -1360,4 +1756,178 @@ func detectMediaExt(rawURL string) string {
 	default:
 		return "mp4"
 	}
+}
+
+func writeNetscapeCookiesFile(rawURL, rawCookies string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", nil
+	}
+
+	var domains []string
+	if host == "youtu.be" || host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") || strings.HasSuffix(host, ".googlevideo.com") {
+		domains = []string{".youtube.com", ".google.com"}
+	} else {
+		base := strings.TrimPrefix(strings.TrimPrefix(host, "www."), "m.")
+		if !strings.HasPrefix(base, ".") {
+			base = "." + base
+		}
+		domains = []string{base}
+	}
+
+	type cookieKV struct{ name, val string }
+	var parsed []cookieKV
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(rawCookies, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, val, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		val = strings.TrimSpace(val)
+		if name == "" || strings.ContainsAny(name, "\r\n\t") || strings.ContainsAny(val, "\r\n\t") {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "path", "domain", "expires", "max-age", "samesite", "secure", "httponly":
+			continue
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		parsed = append(parsed, cookieKV{name: name, val: val})
+	}
+	if len(parsed) == 0 {
+		return "", nil
+	}
+
+	var buf strings.Builder
+	buf.WriteString("# Netscape HTTP Cookie File\n")
+	for _, dom := range domains {
+		for _, c := range parsed {
+			buf.WriteString(dom)
+			buf.WriteString("\tTRUE\t/\tTRUE\t0\t")
+			buf.WriteString(c.name)
+			buf.WriteByte('\t')
+			buf.WriteString(c.val)
+			buf.WriteByte('\n')
+		}
+	}
+
+	f, err := os.CreateTemp("", "ngunx-cookies-*.txt")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.WriteString(buf.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func conciseYtDlpError(stderrText string) string {
+	lines := strings.Split(stderrText, "\n")
+	var lastNonEmpty, lastError string
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		lastNonEmpty = t
+		if strings.HasPrefix(t, "ERROR:") {
+			lastError = strings.TrimSpace(strings.TrimPrefix(t, "ERROR:"))
+		}
+	}
+	msg := lastError
+	if msg == "" {
+		msg = lastNonEmpty
+	}
+	if len(msg) > 220 {
+		msg = msg[:217] + "..."
+	}
+	return msg
+}
+
+// probePreferredIPFlag performs a fast (~1.5s max) parallel TCP dial race on IPv4 vs IPv6
+// so yt-dlp immediately uses whichever address family is routable on the user's current network.
+func probePreferredIPFlag(ctx context.Context, rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "http") {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	raceCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+	defer cancel()
+
+	type dialRes struct {
+		family string
+		ok     bool
+	}
+	ch := make(chan dialRes, 2)
+	for _, fam := range []string{"tcp4", "tcp6"} {
+		go func(network string) {
+			d := net.Dialer{Timeout: 2800 * time.Millisecond}
+			conn, dErr := d.DialContext(raceCtx, network, addr)
+			if dErr == nil && conn != nil {
+				_ = conn.Close()
+				ch <- dialRes{family: network, ok: true}
+				return
+			}
+			ch <- dialRes{family: network, ok: false}
+		}(fam)
+	}
+
+	var ok4, ok6 bool
+	var firstWin string
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-ch:
+			if r.ok {
+				if r.family == "tcp4" {
+					ok4 = true
+				} else {
+					ok6 = true
+				}
+				if firstWin == "" {
+					firstWin = r.family
+				}
+			}
+		case <-raceCtx.Done():
+		}
+	}
+	if ok6 && !ok4 {
+		return "-6"
+	}
+	if ok4 && !ok6 {
+		return "-4"
+	}
+	return ""
 }

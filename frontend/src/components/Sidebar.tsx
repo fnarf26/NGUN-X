@@ -14,6 +14,7 @@ import {
   ListOrdered,
 } from 'lucide-react';
 import type { Category, CategorySummary, Queue, SidebarFilter } from '../types';
+import { useI18n } from '../i18n';
 
 interface SidebarProps {
   categories: Category[];
@@ -80,6 +81,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeFilter,
   onSelectFilter,
 }) => {
+  const { t, tCat } = useI18n();
   const [allExpanded, setAllExpanded] = useState(true);
   const [queuesExpanded, setQueuesExpanded] = useState(true);
 
@@ -111,13 +113,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }`;
 
   return (
-    <aside className="flex w-44 sm:w-52 md:w-60 shrink-0 flex-col border-r border-[#C1CCDF]/80 bg-[#F8FAFC] select-none">
+    <aside className="flex w-44 sm:w-52 md:w-60 shrink-0 flex-col border-r border-[#C1CCDF]/80 bg-[#F8FAFC]">
       <div className="flex items-center justify-between px-4 pt-3.5 pb-2">
         <span className="text-[11px] font-bold uppercase tracking-wider text-[#4D909D]">
-          Categories
+          {t('sidebar.categories')}
         </span>
-        <span className="rounded-full bg-[#C1CCDF]/50 px-2 py-0.5 text-[10px] font-semibold text-[#094154] tabular-nums">
-          {summary.allCount}
+        <span
+          title={t('sidebar.totalCategories')}
+          className="bg-gradient-to-br from-[#094154] to-[#2BA1B9] bg-clip-text text-[15px] font-bold leading-none tracking-tight text-transparent tabular-nums"
+        >
+          {orderedCategories.length}
         </span>
       </div>
 
@@ -143,7 +148,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   size={15}
                   className={isSelected({ kind: 'all' }) ? 'text-[#2BA1B9]' : 'text-[#2BA1B9]'}
                 />
-                <span className="truncate">All Downloads</span>
+                <span className="truncate">{t('sidebar.allDownloads')}</span>
               </span>
               <span
                 className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
@@ -173,7 +178,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <span className={categoryIconColor(cat.name, selected)}>
                         {categoryIcon(cat.name)}
                       </span>
-                      <span className="truncate">{cat.name}</span>
+                      <span className="truncate">{tCat(cat.name)}</span>
                     </span>
                     {count > 0 && (
                       <span
@@ -207,7 +212,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 size={15}
                 className={isSelected({ kind: 'unfinished' }) ? 'text-[#C5B095]' : 'text-[#9A7342]'}
               />
-              <span>Unfinished</span>
+              <span>{t('sidebar.unfinished')}</span>
             </span>
             {summary.unfinishedCount > 0 && (
               <span
@@ -235,7 +240,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 size={15}
                 className={isSelected({ kind: 'finished' }) ? 'text-emerald-300' : 'text-emerald-600'}
               />
-              <span>Finished</span>
+              <span>{t('sidebar.finished')}</span>
             </span>
             {summary.finishedCount > 0 && (
               <span
@@ -271,7 +276,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <span className="flex items-center gap-2.5 truncate">
                 <ListOrdered size={15} className="text-[#4D909D]" />
-                <span>Queues</span>
+                <span>{t('sidebar.queues')}</span>
               </span>
               <span
                 className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${

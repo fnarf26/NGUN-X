@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
 	"ngun-x/app/models"
@@ -256,5 +258,126 @@ func TestExtractFromHTMLRejects403SchemaPlaceholder(t *testing.T) {
 	info, err := extractor.ExtractFromHTML(context.Background(), srv.URL+"/video-page", "", "Mozilla/5.0", "")
 	if err == nil || info != nil {
 		t.Fatalf("expected 403 schema placeholder to be rejected, got info=%+v err=%v", info, err)
+	}
+}
+
+func TestWriteNetscapeCookiesFileAndConciseError(t *testing.T) {
+	path, err := writeNetscapeCookiesFile(
+		"https://www.youtube.com/watch?v=1iaForya1p0",
+		"CONSENT=YES+1; SID=abc123; Path=/; Secure; SID=duplicate; BAD=val\nnewline",
+	)
+	if err != nil {
+		t.Fatalf("writeNetscapeCookiesFile failed: %v", err)
+	}
+	if path == "" {
+		t.Fatal("expected non-empty cookie temp file path")
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read cookie file failed: %v", err)
+	}
+	content := string(raw)
+	if !strings.HasPrefix(content, "# Netscape HTTP Cookie File\n") {
+		t.Errorf("missing Netscape header: %q", content)
+	}
+	if !strings.Contains(content, ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n") {
+		t.Errorf("missing .youtube.com SID entry: %q", content)
+	}
+	if !strings.Contains(content, ".google.com\tTRUE\t/\tTRUE\t0\tCONSENT\tYES+1\n") {
+		t.Errorf("missing .google.com CONSENT entry: %q", content)
+	}
+	if strings.Contains(content, "\tPath\t") || strings.Contains(content, "\tBAD\t") {
+		t.Errorf("unexpected attribute or malformed cookie leaked: %q", content)
+	}
+
+	gotErr := conciseYtDlpError("WARNING: minor\nERROR: [youtube] 1iaForya1p0: Sign in to confirm you're not a bot.\n")
+	wantErr := "[youtube] 1iaForya1p0: Sign in to confirm you're not a bot."
+	if gotErr != wantErr {
+		t.Errorf("conciseYtDlpError = %q, want %q", gotErr, wantErr)
+	}
+}
+
+func TestParseYTInitialPlayerResponseFromWatchHTML(t *testing.T) {
+	sampleHTML := `<!doctype html><html><body><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"FN42T38Ok4k","title":"Chainsaw Man Teaser","lengthSeconds":"90","author":"MAPPA"},"streamingData":{"adaptiveFormats":[{"itag":137,"mimeType":"video/mp4; codecs=\"avc1.640028\"","bitrate":4000000,"width":1920,"height":1080,"contentLength":"45000000","qualityLabel":"1080p","fps":30},{"itag":136,"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","bitrate":2000000,"width":1280,"height":720,"contentLength":"22000000","qualityLabel":"720p","fps":30},{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":129000,"contentLength":"1500000"}]}};var ytInitialData = {};</script></body></html>`
+
+	parsed, err := parseYTInitialPlayerResponse(sampleHTML)
+	if err != nil {
+		t.Fatalf("parseYTInitialPlayerResponse failed: %v", err)
+	}
+	info, err := buildYouTubeMediaInfoFromPlayerResponse(
+		"https://www.youtube.com/watch?v=FN42T38Ok4k",
+		"FN42T38Ok4k",
+		"Mozilla/5.0",
+		"youtube-html",
+		true,
+		parsed,
+	)
+	if err != nil {
+		t.Fatalf("buildYouTubeMediaInfoFromPlayerResponse failed: %v", err)
+	}
+	if info.Extractor != "youtube-html" || info.Title != "Chainsaw Man Teaser" {
+		t.Fatalf("unexpected info header: %+v", info)
+	}
+	if len(info.Formats) != 3 {
+		t.Fatalf("expected 3 formats (1080p, 720p, audio-140), got %d", len(info.Formats))
+	}
+	if info.Formats[0].ID != "mp4-137" || info.Formats[0].FileSize != 45000000 || info.Formats[0].AudioSize != 1500000 {
+		t.Errorf("unexpected top format: %+v", info.Formats[0])
+	}
+	if info.Formats[2].ID != "audio-140" || info.Formats[2].URL == "" {
+		t.Errorf("expected audio preview placeholder URL, got %+v", info.Formats[2])
+	}
+}
+
+func TestYouTubeSelectorPrefersVP9AndHighestFPSBitrate(t *testing.T) {
+	sampleHTML := `<!doctype html><html><body><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"abcdefghijk","title":"High FPS VP9 Test","lengthSeconds":"120","author":"Creator"},"streamingData":{"formats":[{"itag":22,"mimeType":"video/mp4; codecs=\"avc1.64001F\"","bitrate":650000,"width":1280,"height":720,"contentLength":"10000000","qualityLabel":"720p","fps":30,"url":"https://rr1---sn-test.googlevideo.com/videoplayback?itag=22"}],"adaptiveFormats":[{"itag":136,"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","bitrate":1195000,"width":1280,"height":720,"contentLength":"18000000","qualityLabel":"720p","fps":30},{"itag":298,"mimeType":"video/mp4; codecs=\"avc1.4d4020\"","bitrate":2017000,"width":1280,"height":720,"contentLength":"30000000","qualityLabel":"720p60","fps":60},{"itag":247,"mimeType":"video/webm; codecs=\"vp9\"","bitrate":1034000,"width":1280,"height":720,"contentLength":"15000000","qualityLabel":"720p","fps":30},{"itag":302,"mimeType":"video/webm; codecs=\"vp9\"","bitrate":1618000,"width":1280,"height":720,"contentLength":"24000000","qualityLabel":"720p60","fps":60},{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":129000,"contentLength":"2000000"}]}};var ytInitialData = {};</script></body></html>`
+
+	parsed, err := parseYTInitialPlayerResponse(sampleHTML)
+	if err != nil {
+		t.Fatalf("parseYTInitialPlayerResponse failed: %v", err)
+	}
+	info, err := buildYouTubeMediaInfoFromPlayerResponseWithOptions(
+		"https://www.youtube.com/watch?v=abcdefghijk",
+		"abcdefghijk",
+		"Mozilla/5.0",
+		"youtube-html",
+		true,
+		true,
+		parsed,
+	)
+	if err != nil {
+		t.Fatalf("buildYouTubeMediaInfoFromPlayerResponseWithOptions failed: %v", err)
+	}
+
+	if len(info.Formats) < 3 {
+		t.Fatalf("expected at least 3 video formats (vp9-302, mp4-298, prog-22), got %d", len(info.Formats))
+	}
+	if info.Formats[0].ID != "vp9-302" || info.Formats[0].VideoCodec != "VP9" {
+		t.Errorf("expected top 720p format to be vp9-302 (VP9 60fps), got %+v", info.Formats[0])
+	}
+	if info.Formats[1].ID != "mp4-298" || info.Formats[1].VideoCodec != "H.264" {
+		t.Errorf("expected second 720p format to be mp4-298 (H.264 60fps over itag 136), got %+v", info.Formats[1])
+	}
+	if info.Formats[2].ID != "prog-22" {
+		t.Errorf("expected progressive prog-22 after adaptive 720p streams, got %+v", info.Formats[2])
+	}
+
+	best := PickBestFormat(info)
+	if best == nil || best.ID != "vp9-302" {
+		t.Errorf("PickBestFormat = %+v, want vp9-302", best)
+	}
+
+	// Verify itagHintFromFormatID + pickRequestedYouTubeFormat handles vp9-* IDs
+	ytdlpInfo := &models.MediaInfo{
+		Formats: []models.MediaFormat{
+			{ID: "ytdlp-vp9-302", Quality: "720p60", HasVideo: true, HasAudio: true},
+			{ID: "ytdlp-mp4-298", Quality: "720p60", HasVideo: true, HasAudio: true},
+		},
+	}
+	matched := pickRequestedYouTubeFormat(ytdlpInfo, "vp9-302", "720p60", "")
+	if matched == nil || matched.ID != "ytdlp-vp9-302" {
+		t.Errorf("pickRequestedYouTubeFormat(vp9-302) = %+v, want ytdlp-vp9-302", matched)
 	}
 }

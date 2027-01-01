@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Download } from '../types';
+import { useI18n } from '../i18n';
 
 interface ContextMenuProps {
   x: number;
@@ -37,6 +38,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onCopyUrl,
   onDelete,
 }) => {
+  const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -92,16 +94,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       style={{ left, top }}
       className="fixed z-50 w-52 rounded-xl border border-[#C1CCDF] bg-white py-1.5 shadow-xl ring-1 ring-[#094154]/10"
     >
-      {btn('Download Progress', <Activity size={14} />, onOpenProgress)}
+      {btn(t('ctx.downloadProgress'), <Activity size={14} />, onOpenProgress)}
       <div className="my-1 border-t border-[#C1CCDF]/60" />
-      {btn('Resume Download', <Play size={14} />, onResume, isActive || isCompleted)}
-      {btn('Pause / Stop', <Square size={14} />, onStop, !isActive)}
+      {btn(t('ctx.resumeDownload'), <Play size={14} />, onResume, isActive || isCompleted)}
+      {btn(t('ctx.pauseStop'), <Square size={14} />, onStop, !isActive)}
       <div className="my-1 border-t border-[#C1CCDF]/60" />
-      {btn('Open File', <FileCheck2 size={14} />, onOpenFile, !isCompleted)}
-      {btn('Open Folder', <FolderOpen size={14} />, onOpenFolder)}
-      {btn('Copy Download URL', <Copy size={14} />, onCopyUrl)}
+      {btn(t('ctx.openFile'), <FileCheck2 size={14} />, onOpenFile, !isCompleted)}
+      {btn(t('ctx.openFolder'), <FolderOpen size={14} />, onOpenFolder)}
+      {btn(t('ctx.copyUrl'), <Copy size={14} />, onCopyUrl)}
       <div className="my-1 border-t border-[#C1CCDF]/60" />
-      {btn('Remove Download...', <Trash2 size={14} />, onDelete, false, true)}
+      {btn(t('ctx.removeDownload'), <Trash2 size={14} />, onDelete, false, true)}
     </div>
   );
 };

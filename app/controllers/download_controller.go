@@ -75,7 +75,7 @@ func (c *DownloadController) GetProgressSnapshot(id string) (*models.ProgressSna
 
 // ProbeURL inspects a remote URL via HEAD / Range probe or video page extractor before adding a download.
 func (c *DownloadController) ProbeURL(rawURL, cookies, userAgent, referer string) (*models.ProbeResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
 	return c.engine.ProbeURL(ctx, rawURL, nil, cookies, userAgent, referer)
 }
@@ -83,6 +83,11 @@ func (c *DownloadController) ProbeURL(rawURL, cookies, userAgent, referer string
 // AddDownload registers a new download and starts it if req.StartImmediately is true.
 func (c *DownloadController) AddDownload(req models.AddDownloadRequest) (*models.Download, error) {
 	return c.engine.AddDownload(req)
+}
+
+// PrewarmYouTube starts resolving YouTube streams in the background while Download File Info is open.
+func (c *DownloadController) PrewarmYouTube(req models.AddDownloadRequest) {
+	c.engine.PrewarmYouTubeFromRequest(req)
 }
 
 // StartDownload starts or resumes a download.

@@ -1,12 +1,18 @@
 {
   "manifest_version": 3,
   "name": "NGUN-X Download Manager Integration",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Automatically intercepts browser downloads (Google Drive, direct files) and detects video & music streams for NGUN-X Desktop.",
   "browser_specific_settings": {
     "gecko": {
       "id": "ngunx-bridge@ngunx.local",
-      "strict_min_version": "128.0"
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
     }
   },
   "icons": {

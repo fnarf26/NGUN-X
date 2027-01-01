@@ -180,6 +180,8 @@ export interface Queue {
   activeCount: number;
 }
 
+export type AppLanguage = 'en' | 'id';
+
 export interface AppSettings {
   defaultSaveDir: string;
   defaultConnections: number;
@@ -193,6 +195,7 @@ export interface AppSettings {
   categorizeSubfolders: boolean;
   maxRetries: number;
   showTrayNotifications: boolean;
+  language: AppLanguage;
 }
 
 export interface BridgeStatus {
@@ -211,6 +214,31 @@ export interface MediaToolStatus {
   ffmpegReady: boolean;
   ffmpegPath: string;
   lastError?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string;
+  assetUrl: string;
+  assetSize: number;
+  publishedAt: string;
+}
+
+export interface UpdateDownloadState {
+  status: 'idle' | 'downloading' | 'ready' | 'installing' | 'error';
+  latestVersion: string;
+  assetName: string;
+  filePath: string;
+  downloaded: number;
+  totalSize: number;
+  progress: number;
+  transferRate: number;
+  errorMessage?: string;
 }
 
 export type SidebarFilter =

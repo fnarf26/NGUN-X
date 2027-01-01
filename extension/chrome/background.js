@@ -727,13 +727,12 @@ async function ensureDesktopRunning() {
   wakeDesktopPromise = (async () => {
     const resp = await sendNativeMessageSafe(NATIVE_HOST_NAME, { action: 'ensure_running' });
     if (resp?.ok) {
-      // Wait briefly until browser fetch can reach the freshly bound localhost bridge
-      for (let i = 0; i < 10; i++) {
+      // Wait up to ~7.5s for cold-starting NGUN-X Desktop to bind 127.0.0.1:45890
+      for (let i = 0; i < 25; i++) {
         const h = await checkBridgeHealth();
         if (h.online) return true;
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 300));
       }
-      return true;
     }
     const recheck = await checkBridgeHealth();
     return Boolean(recheck.online);
@@ -744,26 +743,43 @@ async function ensureDesktopRunning() {
   return wakeDesktopPromise;
 }
 
+async function hasLocalhostHostPermission() {
+  if (!IS_FIREFOX || !ext.permissions?.contains) return true;
+  try {
+    return await ext.permissions.contains({ origins: ['http://127.0.0.1/*'] });
+  } catch {
+    return true;
+  }
+}
+
 async function fetchBridge(path, init) {
   try {
     return await fetch(`${BRIDGE_BASE}${path}`, init);
-  } catch {
-    // NGUN-X Desktop is not open — auto-launch hidden background engine via Native Messaging (IDM style)
+  } catch (firstErr) {
+    // On Firefox MV3, signed add-ons require host permissions to be enabled in about:addons -> Permissions
+    const hasPerm = await hasLocalhostHostPermission();
+    if (!hasPerm) {
+      throw new Error(
+        'Izin akses ekstensi Firefox belum diaktifkan. Buka about:addons → NGUN-X → Permissions lalu aktifkan "Access your data for all websites".'
+      );
+    }
+
+    // NGUN-X Desktop is not open — auto-launch hidden background engine via Native Messaging
     const woke = await ensureDesktopRunning();
     if (!woke) {
       throw new Error('NGUN-X Desktop belum aktif. Buka aplikasi NGUN-X terlebih dahulu (127.0.0.1:45890).');
     }
-    let lastErr;
+    let lastErr = firstErr;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         return await fetch(`${BRIDGE_BASE}${path}`, init);
       } catch (err) {
         lastErr = err;
-        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
       }
     }
     throw new Error(
-      `Gagal terhubung ke NGUN-X Desktop (127.0.0.1:45890). Pastikan NGUN-X aktif & izin akses ekstensi di browser diaktifkan (${lastErr?.message || 'network error'}).`
+      `Gagal terhubung ke NGUN-X Desktop (127.0.0.1:45890). Pastikan NGUN-X aktif & Localhost Bridge menyala di Options (${lastErr?.message || 'network error'}).`
     );
   }
 }
@@ -954,6 +970,28 @@ function isInterceptableDownloadUrl(rawUrl) {
   }
 }
 
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|bmp|svg|ico|avif|heic|heif|tiff?|jfif|jxl)$/i;
+
+function isImageDownloadItem(item, suggestedFilename, dlUrl) {
+  const mime = String(item?.mime || '').trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+
+  const candidateNames = [suggestedFilename, item?.filename].filter(Boolean);
+  for (const name of candidateNames) {
+    if (IMAGE_EXT_RE.test(extractBasename(name))) return true;
+  }
+
+  if (dlUrl) {
+    try {
+      const pathname = decodeURIComponent(new URL(dlUrl).pathname || '');
+      if (IMAGE_EXT_RE.test(pathname)) return true;
+    } catch {
+      if (IMAGE_EXT_RE.test(dlUrl.split(/[?#]/)[0])) return true;
+    }
+  }
+  return false;
+}
+
 async function interceptBrowserDownloadItem(item, suggestedFilename = '') {
   if (!item || typeof item.id === 'undefined') return;
   if (handledBrowserDownloads.has(item.id)) return;
@@ -966,6 +1004,13 @@ async function interceptBrowserDownloadItem(item, suggestedFilename = '') {
   const dlUrl = item.finalUrl || item.url || '';
   if (!isInterceptableDownloadUrl(dlUrl)) return;
   if (item.state && item.state !== 'in_progress') return;
+
+  // Let the browser handle image downloads natively (jpg, png, webp, gif, svg, etc.)
+  if (isImageDownloadItem(item, suggestedFilename, dlUrl)) {
+    handledBrowserDownloads.add(item.id);
+    setTimeout(() => handledBrowserDownloads.delete(item.id), 60000);
+    return;
+  }
 
   handledBrowserDownloads.add(item.id);
   setTimeout(() => handledBrowserDownloads.delete(item.id), 60000);

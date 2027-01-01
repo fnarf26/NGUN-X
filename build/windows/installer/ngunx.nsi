@@ -2,7 +2,7 @@
 
 !define PRODUCT_NAME "NGUN-X"
 !define PRODUCT_FULLNAME "NGUN-X Download Manager"
-!define PRODUCT_VERSION "1.2.0"
+!define PRODUCT_VERSION "1.3.0"
 !define PRODUCT_PUBLISHER "NGUN-X"
 !define PRODUCT_EXE "ngun-x.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NGUN-X"

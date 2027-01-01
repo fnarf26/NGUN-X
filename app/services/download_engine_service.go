@@ -802,6 +802,16 @@ func pickRequestedYouTubeFormat(info *models.MediaInfo, preferredID, preferredQu
 				return f
 			}
 		}
+		// Handle 720p60 <-> 720p or 1080p60 <-> 1080p base height matches cleanly
+		baseQ := strings.SplitN(strings.ToLower(pq), "p", 2)[0] + "p"
+		if len(baseQ) > 1 {
+			for i := range info.Formats {
+				f := &info.Formats[i]
+				if f.HasVideo && f.HasAudio && strings.HasPrefix(strings.ToLower(strings.TrimSpace(f.Quality)), baseQ) {
+					return f
+				}
+			}
+		}
 		for i := range info.Formats {
 			f := &info.Formats[i]
 			if f.HasVideo && strings.EqualFold(strings.TrimSpace(f.Quality), pq) {
@@ -813,7 +823,7 @@ func pickRequestedYouTubeFormat(info *models.MediaInfo, preferredID, preferredQu
 }
 
 // itagHintFromFormatID extracts the YouTube itag from popup/format IDs such as
-// "mp4-136", "prog-18", "audio-140", "ytdlp-mp4-136", "ytdlp-18", "ytdlp-audio-140".
+// "mp4-136", "vp9-247", "prog-18", "audio-140", "ytdlp-mp4-136", "ytdlp-vp9-247", "ytdlp-18", "ytdlp-audio-140".
 func itagHintFromFormatID(id string) (itag string, audioOnly bool, videoOnly bool) {
 	id = strings.ToLower(strings.TrimSpace(id))
 	if id == "" {
@@ -824,7 +834,7 @@ func itagHintFromFormatID(id string) (itag string, audioOnly bool, videoOnly boo
 		id = strings.TrimPrefix(id, "ytdlp-audio-")
 		id = strings.TrimPrefix(id, "audio-")
 	} else {
-		for _, p := range []string{"ytdlp-mp4-", "ytdlp-", "mp4-", "prog-", "yt-"} {
+		for _, p := range []string{"ytdlp-vp9-", "ytdlp-mp4-", "ytdlp-av1-", "ytdlp-", "vp9-", "mp4-", "av1-", "prog-", "yt-"} {
 			if strings.HasPrefix(id, p) {
 				id = strings.TrimPrefix(id, p)
 				break

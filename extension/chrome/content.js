@@ -178,9 +178,23 @@
     const formats = [];
     const previewUrlFor = (f) => f.url || `${canonicalWatch}&itag=${f.itag}`;
 
+    const isBetterCandidate = (f, prev) => {
+      if (!prev) return true;
+      const curFps = Number(f.fps) || 0;
+      const oldFps = Number(prev.fps) || 0;
+      if (curFps !== oldFps) return curFps > oldFps;
+      const curBr = Number(f.bitrate) || 0;
+      const oldBr = Number(prev.bitrate) || 0;
+      if (curBr !== oldBr) return curBr > oldBr;
+      return (parseInt(f.contentLength || '0', 10) || 0) > (parseInt(prev.contentLength || '0', 10) || 0);
+    };
+
+    const progressiveByHeight = new Map();
     for (const f of progressive) {
-      const q = f.qualityLabel || (f.height ? `${f.height}p` : '360p');
-      formats.push({
+      const h = Number(f.height) || 0;
+      const q = f.qualityLabel || (h ? `${h}p` : '360p');
+      if (!progressiveByHeight.has(h)) progressiveByHeight.set(h, []);
+      progressiveByHeight.get(h).push({
         id: `prog-${f.itag}`,
         label: `${q} MP4 (Direct Video + Audio)`,
         quality: q,
@@ -198,49 +212,71 @@
       });
     }
 
-    const byHeight = new Map();
+    const vp9ByHeight = new Map();
+    const h264ByHeight = new Map();
+    const av1ByHeight = new Map();
+    const allHeightSet = new Set(progressiveByHeight.keys());
+
     for (const f of adaptive) {
       const ml = String(f.mimeType || '').toLowerCase();
-      if (!ml.startsWith('video/mp4') || !f.height) continue;
-      const prev = byHeight.get(f.height);
-      if (!prev) {
-        byHeight.set(f.height, f);
-        continue;
+      if (!f.height) continue;
+      if (ml.startsWith('video/webm') || ml.includes('vp9') || ml.includes('vp09')) {
+        if (isBetterCandidate(f, vp9ByHeight.get(f.height))) {
+          vp9ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
+      } else if (ml.startsWith('video/mp4') && ml.includes('avc1')) {
+        if (isBetterCandidate(f, h264ByHeight.get(f.height))) {
+          h264ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
+      } else if (ml.startsWith('video/mp4') && ml.includes('av01')) {
+        if (isBetterCandidate(f, av1ByHeight.get(f.height))) {
+          av1ByHeight.set(f.height, f);
+          allHeightSet.add(f.height);
+        }
       }
-      const curAVC = ml.includes('avc1');
-      const oldAVC = String(prev.mimeType || '').toLowerCase().includes('avc1');
-      if (curAVC && !oldAVC) byHeight.set(f.height, f);
-      else if (curAVC === oldAVC && f.fps > prev.fps) byHeight.set(f.height, f);
     }
 
     const audioUrl = bestMP4Audio ? previewUrlFor(bestMP4Audio) : '';
     const audioSize = bestMP4Audio ? parseInt(bestMP4Audio.contentLength || '0', 10) || 0 : 0;
 
-    Array.from(byHeight.keys())
+    const pushAdaptive = (idPrefix, codecOverride, f) => {
+      const ml = String(f.mimeType || '').toLowerCase();
+      const codec = codecOverride || (ml.includes('avc1') ? 'H.264' : ml.includes('av01') ? 'AV1' : ml.includes('vp9') || ml.includes('vp09') ? 'VP9' : 'MP4');
+      const q = f.qualityLabel || (Number(f.fps) >= 50 ? `${f.height}p${f.fps}` : `${f.height}p`);
+      formats.push({
+        id: `${idPrefix}-${f.itag}`,
+        label: `${q} MP4 • ${codec}${audioUrl ? ' (Video + Audio)' : ' (Video Only)'}`,
+        quality: q,
+        container: 'mp4',
+        videoCodec: codec,
+        audioCodec: 'AAC',
+        url: previewUrlFor(f),
+        audioUrl,
+        fileSize: parseInt(f.contentLength || '0', 10) || 0,
+        audioSize,
+        hasVideo: true,
+        hasAudio: Boolean(audioUrl),
+        needsMux: Boolean(audioUrl),
+        suggestedName: `${safeTitle} [${q}].mp4`,
+        category: 'Video',
+        referer: canonicalWatch,
+      });
+    };
+
+    Array.from(allHeightSet)
       .sort((a, b) => b - a)
       .forEach((h) => {
-        const f = byHeight.get(h);
-        const ml = String(f.mimeType || '').toLowerCase();
-        const codec = ml.includes('avc1') ? 'H.264' : ml.includes('av01') ? 'AV1' : ml.includes('vp9') ? 'VP9' : 'MP4';
-        const q = f.qualityLabel || `${h}p`;
-        formats.push({
-          id: `mp4-${f.itag}`,
-          label: `${q} MP4 • ${codec}${audioUrl ? ' (Video + Audio)' : ' (Video Only)'}`,
-          quality: q,
-          container: 'mp4',
-          videoCodec: codec,
-          audioCodec: 'AAC',
-          url: previewUrlFor(f),
-          audioUrl,
-          fileSize: parseInt(f.contentLength || '0', 10) || 0,
-          audioSize,
-          hasVideo: true,
-          hasAudio: Boolean(audioUrl),
-          needsMux: Boolean(audioUrl),
-          suggestedName: `${safeTitle} [${q}].mp4`,
-          category: 'Video',
-          referer: canonicalWatch,
-        });
+        const vp9F = vp9ByHeight.get(h);
+        const h264F = h264ByHeight.get(h);
+        if (vp9F) pushAdaptive('vp9', 'VP9', vp9F);
+        if (h264F) pushAdaptive('mp4', 'H.264', h264F);
+        if (!vp9F && !h264F && av1ByHeight.has(h)) {
+          pushAdaptive('mp4', 'AV1', av1ByHeight.get(h));
+        }
+        const progs = progressiveByHeight.get(h);
+        if (progs?.length) formats.push(...progs);
       });
 
     audioTracks.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));

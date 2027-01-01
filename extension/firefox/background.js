@@ -970,6 +970,28 @@ function isInterceptableDownloadUrl(rawUrl) {
   }
 }
 
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|bmp|svg|ico|avif|heic|heif|tiff?|jfif|jxl)$/i;
+
+function isImageDownloadItem(item, suggestedFilename, dlUrl) {
+  const mime = String(item?.mime || '').trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+
+  const candidateNames = [suggestedFilename, item?.filename].filter(Boolean);
+  for (const name of candidateNames) {
+    if (IMAGE_EXT_RE.test(extractBasename(name))) return true;
+  }
+
+  if (dlUrl) {
+    try {
+      const pathname = decodeURIComponent(new URL(dlUrl).pathname || '');
+      if (IMAGE_EXT_RE.test(pathname)) return true;
+    } catch {
+      if (IMAGE_EXT_RE.test(dlUrl.split(/[?#]/)[0])) return true;
+    }
+  }
+  return false;
+}
+
 async function interceptBrowserDownloadItem(item, suggestedFilename = '') {
   if (!item || typeof item.id === 'undefined') return;
   if (handledBrowserDownloads.has(item.id)) return;
@@ -982,6 +1004,13 @@ async function interceptBrowserDownloadItem(item, suggestedFilename = '') {
   const dlUrl = item.finalUrl || item.url || '';
   if (!isInterceptableDownloadUrl(dlUrl)) return;
   if (item.state && item.state !== 'in_progress') return;
+
+  // Let the browser handle image downloads natively (jpg, png, webp, gif, svg, etc.)
+  if (isImageDownloadItem(item, suggestedFilename, dlUrl)) {
+    handledBrowserDownloads.add(item.id);
+    setTimeout(() => handledBrowserDownloads.delete(item.id), 60000);
+    return;
+  }
 
   handledBrowserDownloads.add(item.id);
   setTimeout(() => handledBrowserDownloads.delete(item.id), 60000);

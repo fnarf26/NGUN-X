@@ -330,3 +330,54 @@ func TestParseYTInitialPlayerResponseFromWatchHTML(t *testing.T) {
 		t.Errorf("expected audio preview placeholder URL, got %+v", info.Formats[2])
 	}
 }
+
+func TestYouTubeSelectorPrefersVP9AndHighestFPSBitrate(t *testing.T) {
+	sampleHTML := `<!doctype html><html><body><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"abcdefghijk","title":"High FPS VP9 Test","lengthSeconds":"120","author":"Creator"},"streamingData":{"formats":[{"itag":22,"mimeType":"video/mp4; codecs=\"avc1.64001F\"","bitrate":650000,"width":1280,"height":720,"contentLength":"10000000","qualityLabel":"720p","fps":30,"url":"https://rr1---sn-test.googlevideo.com/videoplayback?itag=22"}],"adaptiveFormats":[{"itag":136,"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","bitrate":1195000,"width":1280,"height":720,"contentLength":"18000000","qualityLabel":"720p","fps":30},{"itag":298,"mimeType":"video/mp4; codecs=\"avc1.4d4020\"","bitrate":2017000,"width":1280,"height":720,"contentLength":"30000000","qualityLabel":"720p60","fps":60},{"itag":247,"mimeType":"video/webm; codecs=\"vp9\"","bitrate":1034000,"width":1280,"height":720,"contentLength":"15000000","qualityLabel":"720p","fps":30},{"itag":302,"mimeType":"video/webm; codecs=\"vp9\"","bitrate":1618000,"width":1280,"height":720,"contentLength":"24000000","qualityLabel":"720p60","fps":60},{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":129000,"contentLength":"2000000"}]}};var ytInitialData = {};</script></body></html>`
+
+	parsed, err := parseYTInitialPlayerResponse(sampleHTML)
+	if err != nil {
+		t.Fatalf("parseYTInitialPlayerResponse failed: %v", err)
+	}
+	info, err := buildYouTubeMediaInfoFromPlayerResponseWithOptions(
+		"https://www.youtube.com/watch?v=abcdefghijk",
+		"abcdefghijk",
+		"Mozilla/5.0",
+		"youtube-html",
+		true,
+		true,
+		parsed,
+	)
+	if err != nil {
+		t.Fatalf("buildYouTubeMediaInfoFromPlayerResponseWithOptions failed: %v", err)
+	}
+
+	if len(info.Formats) < 3 {
+		t.Fatalf("expected at least 3 video formats (vp9-302, mp4-298, prog-22), got %d", len(info.Formats))
+	}
+	if info.Formats[0].ID != "vp9-302" || info.Formats[0].VideoCodec != "VP9" {
+		t.Errorf("expected top 720p format to be vp9-302 (VP9 60fps), got %+v", info.Formats[0])
+	}
+	if info.Formats[1].ID != "mp4-298" || info.Formats[1].VideoCodec != "H.264" {
+		t.Errorf("expected second 720p format to be mp4-298 (H.264 60fps over itag 136), got %+v", info.Formats[1])
+	}
+	if info.Formats[2].ID != "prog-22" {
+		t.Errorf("expected progressive prog-22 after adaptive 720p streams, got %+v", info.Formats[2])
+	}
+
+	best := PickBestFormat(info)
+	if best == nil || best.ID != "vp9-302" {
+		t.Errorf("PickBestFormat = %+v, want vp9-302", best)
+	}
+
+	// Verify itagHintFromFormatID + pickRequestedYouTubeFormat handles vp9-* IDs
+	ytdlpInfo := &models.MediaInfo{
+		Formats: []models.MediaFormat{
+			{ID: "ytdlp-vp9-302", Quality: "720p60", HasVideo: true, HasAudio: true},
+			{ID: "ytdlp-mp4-298", Quality: "720p60", HasVideo: true, HasAudio: true},
+		},
+	}
+	matched := pickRequestedYouTubeFormat(ytdlpInfo, "vp9-302", "720p60", "")
+	if matched == nil || matched.ID != "ytdlp-vp9-302" {
+		t.Errorf("pickRequestedYouTubeFormat(vp9-302) = %+v, want ytdlp-vp9-302", matched)
+	}
+}

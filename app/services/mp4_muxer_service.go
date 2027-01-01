@@ -49,25 +49,29 @@ func (m *MP4MuxerService) HasFFmpeg() bool {
 // Mux combines videoPath and audioPath into outputPath without re-encoding.
 func (m *MP4MuxerService) Mux(videoPath, audioPath, outputPath string) error {
 	if ffmpegPath := m.findFFmpeg(); ffmpegPath != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-
-		cmd := exec.CommandContext(
-			ctx,
-			ffmpegPath,
-			"-nostdin",
-			"-y",
-			"-i", videoPath,
-			"-i", audioPath,
-			"-c", "copy",
-			"-movflags", "+faststart",
-			outputPath,
-		)
-		hideConsoleWindow(cmd)
-		if out, err := cmd.CombinedOutput(); err == nil {
-			return nil
-		} else {
+		for _, extraIn := range [][]string{{}, {"-fflags", "+genpts+discardcorrupt"}} {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			args := append([]string{"-nostdin", "-y"}, extraIn...)
+			args = append(args,
+				"-i", videoPath,
+				"-i", audioPath,
+				"-map", "0:v:0",
+				"-map", "1:a:0",
+				"-c", "copy",
+				"-movflags", "+faststart",
+				outputPath,
+			)
+			cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+			hideConsoleWindow(cmd)
+			out, err := cmd.CombinedOutput()
+			cancel()
+			if err == nil {
+				if info, stErr := os.Stat(outputPath); stErr == nil && info.Size() > 1024 {
+					return nil
+				}
+			}
 			_ = out
+			_ = os.Remove(outputPath)
 		}
 	}
 	return m.muxFragmentedMP4(videoPath, audioPath, outputPath)

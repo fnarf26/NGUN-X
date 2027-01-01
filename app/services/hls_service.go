@@ -2,6 +2,7 @@ package services
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -50,27 +51,36 @@ func IsHLSContentType(ct string) bool {
 }
 
 type hlsVariant struct {
-	URL        string
-	Bandwidth  int64
-	Width      int
-	Height     int
-	Quality    string
-	Codecs     string
+	URL       string
+	AudioURL  string
+	AudioGrp  string
+	Bandwidth int64
+	Width     int
+	Height    int
+	Quality   string
+	Codecs    string
 }
 
 type hlsSegment struct {
-	Index    int
-	Sequence uint64
-	URL      string
-	Duration float64
-	KeyURL   string
-	IVHex    string
+	Index        int
+	Sequence     uint64
+	URL          string
+	Duration     float64
+	KeyURL       string
+	IVHex        string
+	HasByteRange bool
+	ByteStart    int64
+	ByteEnd      int64
 }
 
 type hlsPlaylist struct {
 	IsMaster      bool
 	Variants      []hlsVariant
+	AudioGroups   map[string]string
 	InitURL       string
+	InitHasRange  bool
+	InitByteStart int64
+	InitByteEnd   int64
 	MediaSequence uint64
 	DurationSec   float64
 	Segments      []hlsSegment
@@ -115,13 +125,19 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 		return resolved.String()
 	}
 
-	pl := &hlsPlaylist{}
+	pl := &hlsPlaylist{
+		AudioGroups: make(map[string]string),
+	}
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	// Allow long attribute lines
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var pendingStreamInf map[string]string
 	var pendingDuration float64
+	var pendingHasRange bool
+	var pendingByteStart int64
+	var pendingByteEnd int64
+	var lastByteEnd int64 = -1
 	var curKeyURL string
 	var curIVHex string
 	seq := uint64(0)
@@ -135,6 +151,18 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 
 		if strings.HasPrefix(line, "#") {
 			switch {
+			case strings.HasPrefix(line, "#EXT-X-MEDIA:"):
+				attrs := parseHLSAttributes(strings.TrimPrefix(line, "#EXT-X-MEDIA:"))
+				if strings.EqualFold(attrs["TYPE"], "AUDIO") && attrs["URI"] != "" {
+					grp := attrs["GROUP-ID"]
+					uri := resolve(attrs["URI"])
+					_, exists := pl.AudioGroups[grp]
+					isDef := strings.EqualFold(attrs["DEFAULT"], "YES")
+					if !exists || isDef {
+						pl.AudioGroups[grp] = uri
+					}
+				}
+
 			case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
 				pl.IsMaster = true
 				pendingStreamInf = parseHLSAttributes(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
@@ -150,6 +178,18 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 				attrs := parseHLSAttributes(strings.TrimPrefix(line, "#EXT-X-MAP:"))
 				if uri := attrs["URI"]; uri != "" && pl.InitURL == "" {
 					pl.InitURL = resolve(uri)
+					if br := attrs["BYTERANGE"]; br != "" {
+						parts := strings.SplitN(br, "@", 2)
+						if length, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64); err == nil && length > 0 {
+							var offset int64
+							if len(parts) == 2 {
+								offset, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+							}
+							pl.InitHasRange = true
+							pl.InitByteStart = offset
+							pl.InitByteEnd = offset + length - 1
+						}
+					}
 				}
 
 			case strings.HasPrefix(line, "#EXT-X-KEY:"):
@@ -161,6 +201,22 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 				} else if method == "AES-128" && attrs["URI"] != "" {
 					curKeyURL = resolve(attrs["URI"])
 					curIVHex = attrs["IV"]
+				}
+
+			case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+				spec := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-BYTERANGE:"))
+				parts := strings.SplitN(spec, "@", 2)
+				if length, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64); err == nil && length > 0 {
+					var offset int64
+					if len(parts) == 2 {
+						offset, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+					} else if lastByteEnd >= 0 {
+						offset = lastByteEnd + 1
+					}
+					pendingHasRange = true
+					pendingByteStart = offset
+					pendingByteEnd = offset + length - 1
+					lastByteEnd = pendingByteEnd
 				}
 
 			case strings.HasPrefix(line, "#EXTINF:"):
@@ -197,6 +253,7 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 			}
 			pl.Variants = append(pl.Variants, hlsVariant{
 				URL:       resolved,
+				AudioGrp:  pendingStreamInf["AUDIO"],
 				Bandwidth: bw,
 				Width:     w,
 				Height:    h,
@@ -209,19 +266,30 @@ func ParseM3U8(baseURLStr, content string) (*hlsPlaylist, error) {
 
 		pl.DurationSec += pendingDuration
 		pl.Segments = append(pl.Segments, hlsSegment{
-			Index:    segIdx,
-			Sequence: seq,
-			URL:      resolved,
-			Duration: pendingDuration,
-			KeyURL:   curKeyURL,
-			IVHex:    curIVHex,
+			Index:        segIdx,
+			Sequence:     seq,
+			URL:          resolved,
+			Duration:     pendingDuration,
+			KeyURL:       curKeyURL,
+			IVHex:        curIVHex,
+			HasByteRange: pendingHasRange,
+			ByteStart:    pendingByteStart,
+			ByteEnd:      pendingByteEnd,
 		})
 		segIdx++
 		seq++
 		pendingDuration = 0
+		pendingHasRange = false
 	}
 
 	if len(pl.Variants) > 0 {
+		for i := range pl.Variants {
+			if grp := pl.Variants[i].AudioGrp; grp != "" {
+				if aURL, ok := pl.AudioGroups[grp]; ok {
+					pl.Variants[i].AudioURL = aURL
+				}
+			}
+		}
 		sort.SliceStable(pl.Variants, func(i, j int) bool {
 			if pl.Variants[i].Height != pl.Variants[j].Height {
 				return pl.Variants[i].Height > pl.Variants[j].Height
@@ -277,6 +345,7 @@ func (s *MediaExtractorService) ProbeHLS(
 				Container:     "mp4",
 				VideoCodec:    v.Codecs,
 				URL:           v.URL,
+				AudioURL:      v.AudioURL,
 				FileSize:      0,
 				HasVideo:      true,
 				HasAudio:      true,
@@ -474,33 +543,107 @@ func errorsAsHLSHTTP(err error, target **hlsHTTPError) bool {
 	return false
 }
 
-// stripDisguisedImageHeader removes fake PNG/GIF/JPEG header bytes prepended by some streaming CDNs
-// before MPEG-TS sync packets (0x47 every 188 bytes), leaving normal TS / fMP4 segments untouched.
-func stripDisguisedImageHeader(raw []byte) []byte {
-	if len(raw) < 400 {
-		return raw
+// isISOBMFFSegment reports whether raw begins with an ISO BMFF / fMP4 box header.
+func isISOBMFFSegment(raw []byte) bool {
+	if len(raw) < 12 {
+		return false
 	}
-	// Already valid MPEG-TS or ISO BMFF (fMP4)
-	if raw[0] == 0x47 {
-		return raw
+	box := string(raw[4:8])
+	switch box {
+	case "ftyp", "styp", "moof", "sidx", "mdat", "moov", "free", "prft", "emsg":
+		boxSize := int(binary.BigEndian.Uint32(raw[0:4]))
+		return boxSize == 0 || (boxSize >= 8 && boxSize <= len(raw))
+	default:
+		return false
 	}
-	isFakeImg := (raw[0] == 0x89 && raw[1] == 'P' && raw[2] == 'N' && raw[3] == 'G') ||
-		(raw[0] == 'G' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == '8') ||
-		(raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) ||
-		(raw[0] == 'B' && raw[1] == 'M')
-	if !isFakeImg {
-		return raw
+}
+
+// findEmbeddedISOBMFFOffset scans up to 64 KB for a disguised/obfuscated prefix before an fMP4
+// box (ftyp, styp, moof), validating the 4-byte big-endian box size to avoid false positives.
+func findEmbeddedISOBMFFOffset(raw []byte) int {
+	if len(raw) < 16 {
+		return -1
 	}
-	limit := len(raw) - 377
-	if limit > 4096 {
-		limit = 4096
+	limit := len(raw) - 12
+	if limit > 65536 {
+		limit = 65536
 	}
 	for i := 1; i < limit; i++ {
-		if raw[i] == 0x47 && raw[i+188] == 0x47 && raw[i+376] == 0x47 {
-			return raw[i:]
+		if raw[i+4] != 'f' && raw[i+4] != 's' && raw[i+4] != 'm' {
+			continue
+		}
+		box := string(raw[i+4 : i+8])
+		if box != "ftyp" && box != "styp" && box != "moof" {
+			continue
+		}
+		boxSize := int(binary.BigEndian.Uint32(raw[i : i+4]))
+		if boxSize >= 8 && i+boxSize <= len(raw) {
+			return i
 		}
 	}
-	return raw
+	return -1
+}
+
+// isHTMLOrTextErrorSegment detects HTML/XML/JSON error pages mistakenly served with HTTP 200.
+func isHTMLOrTextErrorSegment(raw []byte) bool {
+	if len(raw) == 0 || len(raw) > 64*1024 {
+		return false
+	}
+	head := strings.ToLower(strings.TrimSpace(string(raw[:min(256, len(raw))])))
+	return strings.HasPrefix(head, "<!doctype html") ||
+		strings.HasPrefix(head, "<html") ||
+		strings.HasPrefix(head, "<head") ||
+		strings.HasPrefix(head, "<?xml") ||
+		(strings.HasPrefix(head, "{") && (strings.Contains(head, `"error"`) || strings.Contains(head, `"message"`)))
+}
+
+// sanitizeHLSSegment validates that raw contains real media bytes, strips ANY disguised/obfuscated
+// prefix (fake PNG, GIF, JPEG, WebP, JSON, random padding up to 64 KB) before MPEG-TS sync packets
+// (0x47 every 188 bytes) or fMP4 boxes (ftyp/styp/moof), and aligns MPEG-TS segments cleanly to
+// 188-byte packet boundaries.
+func sanitizeHLSSegment(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("empty HLS media segment")
+	}
+	if isHTMLOrTextErrorSegment(raw) {
+		return nil, fmt.Errorf("server returned HTML/error page instead of media segment")
+	}
+	// Preserve ISO BMFF (fMP4 / CMAF) segments untouched
+	if isISOBMFFSegment(raw) {
+		return raw, nil
+	}
+	// Already starts on an MPEG-TS sync byte (0x47 every 188 bytes)
+	if len(raw) >= 376 && raw[0] == 0x47 && raw[188] == 0x47 {
+		return alignMPEGTS(raw), nil
+	}
+	// Scan up to 64 KB for disguised/obfuscated headers prepended before MPEG-TS packets
+	if len(raw) >= 377 {
+		limit := len(raw) - 377
+		if limit > 65536 {
+			limit = 65536
+		}
+		for i := 1; i < limit; i++ {
+			if raw[i] == 0x47 && raw[i+188] == 0x47 && raw[i+376] == 0x47 {
+				if i+564 < len(raw) && raw[i+564] != 0x47 {
+					continue
+				}
+				return alignMPEGTS(raw[i:]), nil
+			}
+		}
+	}
+	// Fallback: check if a fake image/header prefix was prepended before an fMP4 (ftyp/styp/moof) box
+	if off := findEmbeddedISOBMFFOffset(raw); off > 0 {
+		return raw[off:], nil
+	}
+	return raw, nil
+}
+
+func alignMPEGTS(ts []byte) []byte {
+	rem := len(ts) % 188
+	if rem > 0 && len(ts)-rem >= 188 {
+		return ts[:len(ts)-rem]
+	}
+	return ts
 }
 
 func decryptHLSBytes(data, key []byte, seg hlsSegment) ([]byte, error) {
@@ -591,9 +734,12 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 
 	// If caller passed a master playlist directly, pick highest resolution variant
 	if pl.IsMaster && len(pl.Variants) > 0 {
-		bestVarURL := pl.Variants[0].URL
+		bestVar := pl.Variants[0]
+		if dl.AudioURL == "" && bestVar.AudioURL != "" {
+			dl.AudioURL = bestVar.AudioURL
+		}
 		vCtx, cancelV := context.WithTimeout(ctx, 25*time.Second)
-		vBody, vResolved, vErr := fetchHLSText(vCtx, e.probeClient, bestVarURL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
+		vBody, vResolved, vErr := fetchHLSText(vCtx, e.probeClient, bestVar.URL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer)
 		cancelV()
 		if vErr != nil {
 			if ctx.Err() != nil {
@@ -603,6 +749,7 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 			e.failTask(dl, fmt.Errorf("fetch HLS variant playlist: %w", vErr))
 			return
 		}
+		resolvedPlURL = vResolved
 		pl, err = ParseM3U8(vResolved, vBody)
 		if err != nil {
 			e.failTask(dl, err)
@@ -633,11 +780,19 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 
 	var initBytes []byte
 	if pl.InitURL != "" {
-		iCtx, cancelI := context.WithTimeout(ctx, 20*time.Second)
-		b, _, iErr := fetchHLSBytes(iCtx, e.httpClient, pl.InitURL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, 0)
-		cancelI()
-		if iErr == nil {
-			initBytes = b
+		var initErr error
+		initBytes, initErr = fetchHLSInitSegment(
+			ctx, e.httpClient, pl,
+			dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, parentQuery,
+			filepath.Join(partsDir, "init.part"),
+		)
+		if initErr != nil {
+			if ctx.Err() != nil {
+				e.markHLSPaused(dl)
+				return
+			}
+			e.failTask(dl, fmt.Errorf("fetch HLS init segment (#EXT-X-MAP): %w", initErr))
+			return
 		}
 	}
 
@@ -840,7 +995,11 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 					}
 
 					sCtx, cancelS := context.WithTimeout(workerCtx, 35*time.Second)
-					raw, _, fErr := fetchHLSBytes(sCtx, e.httpClient, seg.URL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, 0, parentQuery)
+					segHeaders := dl.Headers
+					if seg.HasByteRange && seg.ByteEnd >= seg.ByteStart {
+						segHeaders = cloneHeadersWithRange(dl.Headers, seg.ByteStart, seg.ByteEnd)
+					}
+					raw, _, fErr := fetchHLSBytes(sCtx, e.httpClient, seg.URL, segHeaders, dl.Cookies, dl.UserAgent, dl.Referer, 0, parentQuery)
 					cancelS()
 					if fErr != nil {
 						segErr = fErr
@@ -861,7 +1020,13 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 						}
 						raw = dec
 					}
-					raw = stripDisguisedImageHeader(raw)
+					sanitized, sErr := sanitizeHLSSegment(raw)
+					if sErr != nil {
+						segErr = sErr
+						time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+						continue
+					}
+					raw = sanitized
 
 					segPath := segPathFor(seg.Index)
 					tmpPath := segPath + ".tmp"
@@ -939,7 +1104,11 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	dl.Progress = 99.5
 	e.emitProgressSnapshot(dl, snaps)
 
-	rawCombined := filepath.Join(partsDir, "combined.ts")
+	rawCombinedName := "combined.ts"
+	if len(initBytes) > 0 {
+		rawCombinedName = "combined.mp4"
+	}
+	rawCombined := filepath.Join(partsDir, rawCombinedName)
 	outF, err := os.Create(rawCombined)
 	if err != nil {
 		e.failTask(dl, fmt.Errorf("create combined HLS file: %w", err))
@@ -973,9 +1142,17 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	if dl.AudioURL != "" {
 		dl.StatusText = "Downloading HLS audio track..."
 		e.emitProgressSnapshot(dl, snaps)
-		if aPath, aErr := e.downloadHLSAudioTrack(ctx, dl, partsDir, fetchKey); aErr == nil && aPath != "" {
-			audioCombined = aPath
+		aPath, aErr := e.downloadHLSAudioTrack(ctx, dl, partsDir, parentQuery, fetchKey)
+		if aErr != nil {
+			if ctx.Err() != nil {
+				e.markHLSPaused(dl)
+				return
+			}
+			log.Printf("[NGUN-X HLS] Audio track download failed (%s): %v", dl.AudioURL, aErr)
+			e.failTask(dl, fmt.Errorf("download HLS audio track: %w", aErr))
+			return
 		}
+		audioCombined = aPath
 	}
 
 	// Remux cleanly to faststart MP4 via ffmpeg when available
@@ -983,27 +1160,7 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	e.emitProgressSnapshot(dl, snaps)
 	finalWritten := false
 	if ffmpegPath := e.mp4Muxer.findFFmpeg(); ffmpegPath != "" {
-		mCtx, cancelM := context.WithTimeout(context.Background(), 4*time.Minute)
-		var args1, args2 []string
-		if audioCombined != "" {
-			args1 = []string{"-nostdin", "-y", "-i", rawCombined, "-i", audioCombined, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", dl.SavePath}
-			args2 = []string{"-nostdin", "-y", "-i", rawCombined, "-i", audioCombined, "-c", "copy", "-movflags", "+faststart", dl.SavePath}
-		} else {
-			args1 = []string{"-nostdin", "-y", "-i", rawCombined, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", dl.SavePath}
-			args2 = []string{"-nostdin", "-y", "-i", rawCombined, "-c", "copy", "-movflags", "+faststart", dl.SavePath}
-		}
-		cmd := exec.CommandContext(mCtx, ffmpegPath, args1...)
-		hideConsoleWindow(cmd)
-		if err := cmd.Run(); err == nil {
-			finalWritten = true
-		} else {
-			cmd2 := exec.CommandContext(mCtx, ffmpegPath, args2...)
-			hideConsoleWindow(cmd2)
-			if err2 := cmd2.Run(); err2 == nil {
-				finalWritten = true
-			}
-		}
-		cancelM()
+		finalWritten = remuxHLSToMP4(ffmpegPath, rawCombined, audioCombined, dl.SavePath)
 	}
 
 	if !finalWritten {
@@ -1043,10 +1200,64 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 	e.executeCompletionActions(dl)
 }
 
+func fetchHLSInitSegment(
+	ctx context.Context,
+	client *http.Client,
+	pl *hlsPlaylist,
+	headers map[string]string,
+	cookies, userAgent, referer, parentQuery, cachePath string,
+) ([]byte, error) {
+	if pl == nil || pl.InitURL == "" {
+		return nil, nil
+	}
+	if cachePath != "" {
+		if cached, err := os.ReadFile(cachePath); err == nil && len(cached) > 0 {
+			if sanitized, sErr := sanitizeHLSSegment(cached); sErr == nil && len(sanitized) > 0 {
+				return sanitized, nil
+			}
+		}
+	}
+
+	reqHeaders := headers
+	if pl.InitHasRange && pl.InitByteEnd >= pl.InitByteStart {
+		reqHeaders = cloneHeadersWithRange(headers, pl.InitByteStart, pl.InitByteEnd)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		iCtx, cancelI := context.WithTimeout(ctx, 25*time.Second)
+		raw, _, err := fetchHLSBytes(iCtx, client, pl.InitURL, reqHeaders, cookies, userAgent, referer, 0, parentQuery)
+		cancelI()
+		if err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			continue
+		}
+		sanitized, sErr := sanitizeHLSSegment(raw)
+		if sErr != nil {
+			lastErr = sErr
+			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			continue
+		}
+		if cachePath != "" {
+			tmpPath := cachePath + ".tmp"
+			if wErr := os.WriteFile(tmpPath, sanitized, 0o644); wErr == nil {
+				_ = os.Rename(tmpPath, cachePath)
+			}
+		}
+		return sanitized, nil
+	}
+	return nil, lastErr
+}
+
 func (e *DownloadEngineService) downloadHLSAudioTrack(
 	ctx context.Context,
 	dl *models.Download,
 	partsDir string,
+	fallbackParentQuery string,
 	fetchKey func(string) ([]byte, error),
 ) (string, error) {
 	plCtx, cancelPl := context.WithTimeout(ctx, 25*time.Second)
@@ -1060,13 +1271,21 @@ func (e *DownloadEngineService) downloadHLSAudioTrack(
 		return "", fmt.Errorf("empty HLS audio playlist")
 	}
 
+	audioParentQuery := fallbackParentQuery
+	if uPl, pErr := url.Parse(resolvedURL); pErr == nil && uPl.RawQuery != "" {
+		audioParentQuery = uPl.RawQuery
+	}
+
 	var initBytes []byte
 	if pl.InitURL != "" {
-		iCtx, cancelI := context.WithTimeout(ctx, 20*time.Second)
-		b, _, iErr := fetchHLSBytes(iCtx, e.httpClient, pl.InitURL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, 0)
-		cancelI()
-		if iErr == nil {
-			initBytes = b
+		var iErr error
+		initBytes, iErr = fetchHLSInitSegment(
+			ctx, e.httpClient, pl,
+			dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, audioParentQuery,
+			filepath.Join(partsDir, "audio_init.part"),
+		)
+		if iErr != nil {
+			return "", fmt.Errorf("fetch HLS audio init segment: %w", iErr)
 		}
 	}
 
@@ -1094,20 +1313,33 @@ func (e *DownloadEngineService) downloadHLSAudioTrack(
 				if wCtx.Err() != nil {
 					return
 				}
+				segPath := filepath.Join(partsDir, fmt.Sprintf("aseg_%06d.part", seg.Index))
+				if info, statErr := os.Stat(segPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
+					continue
+				}
 				var lastErr error
-				for attempt := 0; attempt < 3; attempt++ {
+				for attempt := 0; attempt < 4; attempt++ {
+					if wCtx.Err() != nil {
+						return
+					}
 					var keyBytes []byte
 					if seg.KeyURL != "" {
 						keyBytes, lastErr = fetchKey(seg.KeyURL)
 						if lastErr != nil {
+							time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
 							continue
 						}
 					}
+					segHeaders := dl.Headers
+					if seg.HasByteRange && seg.ByteEnd >= seg.ByteStart {
+						segHeaders = cloneHeadersWithRange(dl.Headers, seg.ByteStart, seg.ByteEnd)
+					}
 					sCtx, cancelS := context.WithTimeout(wCtx, 30*time.Second)
-					raw, _, fErr := fetchHLSBytes(sCtx, e.httpClient, seg.URL, dl.Headers, dl.Cookies, dl.UserAgent, dl.Referer, 0)
+					raw, _, fErr := fetchHLSBytes(sCtx, e.httpClient, seg.URL, segHeaders, dl.Cookies, dl.UserAgent, dl.Referer, 0, audioParentQuery)
 					cancelS()
 					if fErr != nil {
 						lastErr = fErr
+						time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
 						continue
 					}
 					if len(keyBytes) == 16 {
@@ -1115,9 +1347,21 @@ func (e *DownloadEngineService) downloadHLSAudioTrack(
 							raw = dec
 						}
 					}
-					segPath := filepath.Join(partsDir, fmt.Sprintf("aseg_%06d.part", seg.Index))
-					if wErr := os.WriteFile(segPath, raw, 0o644); wErr != nil {
+					if sanitized, sErr := sanitizeHLSSegment(raw); sErr == nil {
+						raw = sanitized
+					} else {
+						lastErr = sErr
+						time.Sleep(time.Duration(attempt+1) * 400 * time.Millisecond)
+						continue
+					}
+					tmpPath := segPath + ".tmp"
+					if wErr := os.WriteFile(tmpPath, raw, 0o644); wErr != nil {
 						lastErr = wErr
+						break
+					}
+					if rErr := os.Rename(tmpPath, segPath); rErr != nil {
+						_ = os.Remove(tmpPath)
+						lastErr = rErr
 						break
 					}
 					lastErr = nil
@@ -1138,13 +1382,20 @@ func (e *DownloadEngineService) downloadHLSAudioTrack(
 	default:
 	}
 
-	audioPath := filepath.Join(partsDir, "audio_combined.ts")
+	audioName := "audio_combined.ts"
+	if len(initBytes) > 0 {
+		audioName = "audio_combined.mp4"
+	}
+	audioPath := filepath.Join(partsDir, audioName)
 	outF, err := os.Create(audioPath)
 	if err != nil {
 		return "", err
 	}
 	if len(initBytes) > 0 {
-		_, _ = outF.Write(initBytes)
+		if _, wErr := outF.Write(initBytes); wErr != nil {
+			_ = outF.Close()
+			return "", wErr
+		}
 	}
 	for i := 0; i < total; i++ {
 		b, rErr := os.ReadFile(filepath.Join(partsDir, fmt.Sprintf("aseg_%06d.part", i)))
@@ -1188,4 +1439,70 @@ func copyFileFallback(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+func cloneHeadersWithRange(base map[string]string, start, end int64) map[string]string {
+	out := make(map[string]string, len(base)+1)
+	for k, v := range base {
+		out[k] = v
+	}
+	out["Range"] = fmt.Sprintf("bytes=%d-%d", start, end)
+	return out
+}
+
+// remuxHLSToMP4 remuxes concatenated HLS segments (and optional separate audio track)
+// into a clean faststart MP4 while stripping non-MP4 data/subtitle tracks (e.g. timed_id3)
+// and tolerating streaming discontinuity/timestamp glitches.
+func remuxHLSToMP4(ffmpegPath, videoInput, audioInput, savePath string) bool {
+	mCtx, cancelM := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancelM()
+
+	commonIn := []string{"-nostdin", "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err", "-i", videoInput}
+	mapArgs := []string{"-map", "0:v:0?", "-map", "0:a:0?", "-dn", "-sn"}
+	if audioInput != "" {
+		commonIn = append(commonIn, "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err", "-i", audioInput)
+		mapArgs = []string{"-map", "0:v:0?", "-map", "1:a:0?", "-dn", "-sn"}
+	}
+
+	isFMP4 := strings.HasSuffix(strings.ToLower(videoInput), ".mp4") ||
+		strings.HasSuffix(strings.ToLower(audioInput), ".mp4")
+
+	var attempts [][]string
+	if isFMP4 {
+		attempts = [][]string{
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c", "copy", "-movflags", "+faststart", savePath),
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", savePath),
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", savePath),
+		}
+	} else {
+		attempts = [][]string{
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", savePath),
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c", "copy", "-movflags", "+faststart", savePath),
+			append(append(append([]string{}, commonIn...), mapArgs...), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", savePath),
+		}
+	}
+
+	var lastStderr string
+	for _, args := range attempts {
+		_ = os.Remove(savePath)
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(mCtx, ffmpegPath, args...)
+		cmd.WaitDelay = 2 * time.Second
+		hideConsoleWindow(cmd)
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil {
+			if info, statErr := os.Stat(savePath); statErr == nil && info.Size() > 1024 {
+				return true
+			}
+		}
+		lastStderr = stderr.String()
+	}
+	if lastStderr != "" {
+		lines := strings.Split(strings.TrimSpace(lastStderr), "\n")
+		if len(lines) > 4 {
+			lines = lines[len(lines)-4:]
+		}
+		log.Printf("[NGUN-X HLS] FFmpeg remux failed for %s: %s", savePath, strings.Join(lines, " | "))
+	}
+	return false
 }

@@ -142,6 +142,9 @@ func (a *Application) OnStartup(ctx context.Context) {
 		a.WindowController.CloseAllChildren()
 		runtime.Quit(ctx)
 	}
+	a.WindowController.SetIdleAfterMainCloseHooks(func() int {
+		return a.DownloadEngine.ActiveCount()
+	}, quitApp)
 	a.DownloadEngine.SetOnQuitRequest(quitApp)
 	if a.Updater != nil {
 		a.Updater.SetOnQuitRequest(quitApp)
@@ -154,6 +157,7 @@ func (a *Application) OnStartup(ctx context.Context) {
 	}()
 
 	a.Bridge.SetShowMainWindowHandler(func() {
+		a.WindowController.SetMainHidden(false)
 		runtime.WindowUnminimise(ctx)
 		runtime.WindowShow(ctx)
 		runtime.WindowSetAlwaysOnTop(ctx, true)
@@ -171,9 +175,20 @@ func (a *Application) OnStartup(ctx context.Context) {
 	}
 }
 
-// OnBeforeClose prevents closing the main window while any floating/child window is still open.
-func (a *Application) OnBeforeClose(_ context.Context) bool {
-	return !a.WindowController.CanCloseMainWindow()
+// OnBeforeClose prevents closing the main window while blocking modal windows (Options,
+// Scheduler, Add URL, Delete Confirm, About) remain open, while allowing the main window
+// to hide cleanly when only download lifecycle windows (progress, download-info, complete)
+// are open.
+func (a *Application) OnBeforeClose(ctx context.Context) bool {
+	if !a.WindowController.CanCloseMainWindow() {
+		return true
+	}
+	if a.WindowController.HasAnyChildren() {
+		a.WindowController.SetMainHidden(true)
+		runtime.WindowHide(ctx)
+		return true
+	}
+	return false
 }
 
 // OnShutdown cleanly pauses active downloads, flushes SQLite WAL, and stops background servers.

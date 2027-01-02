@@ -127,4 +127,10 @@ func TestFetchHLSInitSegmentInheritsCrossHostParentQuery(t *testing.T) {
 	if !bytes.Equal(cleaned, fmp4Init) {
 		t.Fatalf("expected disguised prefix stripped before ftyp, got len=%d", len(cleaned))
 	}
+
+	// Verify JPEG-wrapped opaque/custom-encrypted payload (no TS sync, no fMP4 boxes) fails fast instead of producing corrupt MJPEG MP4
+	opaqueEncrypted := append([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0xFF, 0xD9}, bytes.Repeat([]byte{0x5A, 0xC3, 0x91, 0x2F}, 2048)...)
+	if _, err := sanitizeHLSSegment(opaqueEncrypted); err == nil {
+		t.Fatal("expected custom-encrypted image-wrapped HLS segment to be rejected")
+	}
 }

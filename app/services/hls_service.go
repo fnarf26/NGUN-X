@@ -597,9 +597,34 @@ func isHTMLOrTextErrorSegment(raw []byte) bool {
 		(strings.HasPrefix(head, "{") && (strings.Contains(head, `"error"`) || strings.Contains(head, `"message"`)))
 }
 
+// isDisguisedImagePrefix reports whether raw starts with JPEG, PNG, GIF, or WebP magic bytes.
+func isDisguisedImagePrefix(raw []byte) bool {
+	if len(raw) < 12 {
+		return false
+	}
+	// JPEG: FF D8 FF
+	if raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF {
+		return true
+	}
+	// PNG: 89 50 4E 47 0D 0A 1A 0A
+	if bytes.HasPrefix(raw, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}) {
+		return true
+	}
+	// GIF: GIF87a / GIF89a
+	if bytes.HasPrefix(raw, []byte("GIF87a")) || bytes.HasPrefix(raw, []byte("GIF89a")) {
+		return true
+	}
+	// WebP: RIFF....WEBP
+	if bytes.HasPrefix(raw, []byte("RIFF")) && string(raw[8:12]) == "WEBP" {
+		return true
+	}
+	return false
+}
+
 // sanitizeHLSSegment validates that raw contains real media bytes, strips ANY disguised/obfuscated
-// prefix (fake PNG, GIF, JPEG, WebP, JSON, random padding up to 64 KB) before MPEG-TS sync packets
-// (0x47 every 188 bytes) or fMP4 boxes (ftyp/styp/moof), and aligns MPEG-TS segments cleanly to
+// prefix (fake PNG, GIF, JPEG, WebP, JSON, random padding up to 256 KB) before MPEG-TS sync packets
+// (0x47 every 188 bytes) or fMP4 boxes (ftyp/styp/moof), rejects non-standard encrypted image-wrapped
+// segments that contain no decodable TS/fMP4 payload, and aligns MPEG-TS segments cleanly to
 // 188-byte packet boundaries.
 func sanitizeHLSSegment(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
@@ -616,11 +641,11 @@ func sanitizeHLSSegment(raw []byte) ([]byte, error) {
 	if len(raw) >= 376 && raw[0] == 0x47 && raw[188] == 0x47 {
 		return alignMPEGTS(raw), nil
 	}
-	// Scan up to 64 KB for disguised/obfuscated headers prepended before MPEG-TS packets
+	// Scan up to 256 KB for disguised/obfuscated headers prepended before MPEG-TS packets
 	if len(raw) >= 377 {
 		limit := len(raw) - 377
-		if limit > 65536 {
-			limit = 65536
+		if limit > 262144 {
+			limit = 262144
 		}
 		for i := 1; i < limit; i++ {
 			if raw[i] == 0x47 && raw[i+188] == 0x47 && raw[i+376] == 0x47 {
@@ -634,6 +659,11 @@ func sanitizeHLSSegment(raw []byte) ([]byte, error) {
 	// Fallback: check if a fake image/header prefix was prepended before an fMP4 (ftyp/styp/moof) box
 	if off := findEmbeddedISOBMFFOffset(raw); off > 0 {
 		return raw[off:], nil
+	}
+	// If the segment starts with an image header (JPEG/PNG/GIF/WebP) and contains neither MPEG-TS
+	// nor fMP4 payload, the site is using proprietary/custom JS player encryption instead of standard HLS.
+	if isDisguisedImagePrefix(raw) {
+		return nil, fmt.Errorf("unsupported custom-encrypted HLS stream (image-wrapped segment without standard #EXT-X-KEY)")
 	}
 	return raw, nil
 }
@@ -1023,6 +1053,9 @@ func (e *DownloadEngineService) runHLSDownload(ctx context.Context, task *active
 					sanitized, sErr := sanitizeHLSSegment(raw)
 					if sErr != nil {
 						segErr = sErr
+						if strings.Contains(sErr.Error(), "unsupported custom-encrypted HLS stream") {
+							break
+						}
 						time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
 						continue
 					}

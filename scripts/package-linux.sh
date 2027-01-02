@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.2.0}"
+VERSION="${1:-1.3.0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_PATH="$ROOT/build/bin/ngun-x"
+YTDLP_PATH="$ROOT/build/bin/yt-dlp"
 RELEASE_DIR="$ROOT/build/release"
 STAGE_NAME="NGUN-X-v${VERSION}-linux-amd64"
 STAGE_DIR="$RELEASE_DIR/$STAGE_NAME"
@@ -21,6 +22,10 @@ mkdir -p "$STAGE_DIR/extension"
 
 cp "$BIN_PATH" "$STAGE_DIR/ngun-x"
 chmod +x "$STAGE_DIR/ngun-x"
+if [[ -f "$YTDLP_PATH" ]]; then
+  cp "$YTDLP_PATH" "$STAGE_DIR/yt-dlp"
+  chmod +x "$STAGE_DIR/yt-dlp"
+fi
 cp "$ROOT/build/appicon.png" "$STAGE_DIR/ngun-x.png"
 
 cp -r "$ROOT/extension/chrome" "$STAGE_DIR/extension/"
@@ -39,6 +44,10 @@ ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
 install -m 755 "$HERE/ngun-x" "$BIN_DIR/ngun-x"
+if [[ -f "$HERE/yt-dlp" ]]; then
+  mkdir -p "${HOME}/.config/NGUN-X/bin"
+  install -m 755 "$HERE/yt-dlp" "${HOME}/.config/NGUN-X/bin/yt-dlp"
+fi
 install -m 644 "$HERE/ngun-x.png" "$ICON_DIR/ngun-x.png"
 
 cat > "$APP_DIR/ngun-x.desktop" <<DESKTOP
@@ -112,6 +121,14 @@ Categories=Network;FileTransfer;
 StartupWMClass=ngun-x
 EOF
 
+  YTDLP_NFPM_ENTRY=""
+  if [[ -f "$YTDLP_PATH" ]]; then
+    YTDLP_NFPM_ENTRY="  - src: \"${YTDLP_PATH}\"
+    dst: \"/usr/share/ngun-x/bin/yt-dlp\"
+    file_info:
+      mode: 0755"
+  fi
+
   NFPM_DEB_CFG="$RELEASE_DIR/nfpm-deb.yaml"
   cat > "$NFPM_DEB_CFG" <<EOF
 name: "ngun-x"
@@ -124,11 +141,14 @@ homepage: "https://github.com/fnarf26/NGUN-X"
 depends:
   - libgtk-3-0
   - libwebkit2gtk-4.1-0
+recommends:
+  - ffmpeg
 contents:
   - src: "${BIN_PATH}"
     dst: "/usr/bin/ngun-x"
     file_info:
       mode: 0755
+${YTDLP_NFPM_ENTRY}
   - src: "${ROOT}/build/appicon.png"
     dst: "/usr/share/icons/hicolor/512x512/apps/ngun-x.png"
     file_info:
@@ -157,11 +177,14 @@ homepage: "https://github.com/fnarf26/NGUN-X"
 depends:
   - gtk3
   - webkit2gtk4.1
+recommends:
+  - ffmpeg
 contents:
   - src: "${BIN_PATH}"
     dst: "/usr/bin/ngun-x"
     file_info:
       mode: 0755
+${YTDLP_NFPM_ENTRY}
   - src: "${ROOT}/build/appicon.png"
     dst: "/usr/share/icons/hicolor/512x512/apps/ngun-x.png"
     file_info:

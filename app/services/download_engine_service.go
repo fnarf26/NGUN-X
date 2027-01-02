@@ -89,6 +89,65 @@ type DownloadEngineService struct {
 	onQuitRequest  func()
 }
 
+type ipFamilyRoundTripper struct {
+	def *http.Transport
+	v4  *http.Transport
+	v6  *http.Transport
+}
+
+func dialNetworkForURL(u *url.URL) string {
+	if u == nil || !strings.Contains(strings.ToLower(u.Hostname()), "googlevideo.com") {
+		return ""
+	}
+	ipParam := strings.TrimSpace(u.Query().Get("ip"))
+	if ipParam == "" {
+		return ""
+	}
+	parsed := net.ParseIP(ipParam)
+	if parsed == nil {
+		return ""
+	}
+	if parsed.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp6"
+}
+
+func (rt *ipFamilyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch dialNetworkForURL(req.URL) {
+	case "tcp4":
+		return rt.v4.RoundTrip(req)
+	case "tcp6":
+		return rt.v6.RoundTrip(req)
+	default:
+		return rt.def.RoundTrip(req)
+	}
+}
+
+func newBaseHTTPTransport(connectTimeout time.Duration, forcedNetwork string) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   connectTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	dialCtx := dialer.DialContext
+	if forcedNetwork != "" {
+		dialCtx = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, forcedNetwork, addr)
+		}
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialCtx,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
+		DisableCompression:    true,
+	}
+}
+
 // NewDownloadEngineService initializes the core multi-threaded download engine.
 func NewDownloadEngineService(
 	appCfg config.AppConfig,
@@ -101,19 +160,11 @@ func NewDownloadEngineService(
 	assembler *FileAssemblerService,
 	events *EventBus,
 ) *DownloadEngineService {
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   time.Duration(dlCfg.ConnectTimeoutSeconds) * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   30 * time.Second,
-		ResponseHeaderTimeout: 45 * time.Second,
-		DisableCompression:    true,
+	connTimeout := time.Duration(dlCfg.ConnectTimeoutSeconds) * time.Second
+	transport := &ipFamilyRoundTripper{
+		def: newBaseHTTPTransport(connTimeout, ""),
+		v4:  newBaseHTTPTransport(connTimeout, "tcp4"),
+		v6:  newBaseHTTPTransport(connTimeout, "tcp6"),
 	}
 
 	httpClient := &http.Client{
@@ -1541,6 +1592,9 @@ func (e *DownloadEngineService) refreshYouTubeStreamURL(ctx context.Context, dl 
 	defer cancel()
 
 	info, err := e.mediaExtractor.ExtractYouTubeMode(rCtx, sourceURL, videoID, dl.Cookies, preferYtDlp)
+	if (err != nil || info == nil || len(info.Formats) == 0) && strings.TrimSpace(dl.Cookies) != "" {
+		info, err = e.mediaExtractor.ExtractYouTubeMode(rCtx, sourceURL, videoID, "", preferYtDlp)
+	}
 	if err != nil || info == nil || len(info.Formats) == 0 {
 		return "", false
 	}

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"ngun-x/app/models"
 )
@@ -379,5 +381,33 @@ func TestYouTubeSelectorPrefersVP9AndHighestFPSBitrate(t *testing.T) {
 	matched := pickRequestedYouTubeFormat(ytdlpInfo, "vp9-302", "720p60", "")
 	if matched == nil || matched.ID != "ytdlp-vp9-302" {
 		t.Errorf("pickRequestedYouTubeFormat(vp9-302) = %+v, want ytdlp-vp9-302", matched)
+	}
+}
+
+func TestDialNetworkForURLMatchesSignedGooglevideoIPFamily(t *testing.T) {
+	u4, _ := url.Parse("https://rr1---sn-test.googlevideo.com/videoplayback?itag=136&ip=103.10.20.30")
+	if got := dialNetworkForURL(u4); got != "tcp4" {
+		t.Errorf("IPv4 googlevideo dialNetworkForURL = %q, want tcp4", got)
+	}
+	u6, _ := url.Parse("https://rr4---sn-test.googlevideo.com/videoplayback?itag=136&ip=2a09%3Abac5%3Ad664%3A15f%3A%3A23%3A3ca")
+	if got := dialNetworkForURL(u6); got != "tcp6" {
+		t.Errorf("IPv6 googlevideo dialNetworkForURL = %q, want tcp6", got)
+	}
+	uOther, _ := url.Parse("https://example.com/video.mp4?ip=1.2.3.4")
+	if got := dialNetworkForURL(uOther); got != "" {
+		t.Errorf("non-googlevideo dialNetworkForURL = %q, want empty", got)
+	}
+}
+
+func TestIsYtDlpVersionStale(t *testing.T) {
+	now := time.Date(2027, 1, 3, 0, 0, 0, 0, time.UTC)
+	if !isYtDlpVersionStale("2024.04.09", now) {
+		t.Error("expected 2024.04.09 distro yt-dlp to be treated as stale")
+	}
+	if !isYtDlpVersionStale("2025.06.30-1", now) {
+		t.Error("expected 2025.06.30-1 yt-dlp to be treated as stale")
+	}
+	if isYtDlpVersionStale("2026.12.12", now) {
+		t.Error("expected 2026.12.12 yt-dlp to be fresh")
 	}
 }

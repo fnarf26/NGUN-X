@@ -59,6 +59,11 @@ jobs:
       - name: Build NGUN-X Linux binary
         run: wails build -tags webkit2_41 -skipbindings -s
 
+      - name: Bundle latest yt-dlp Linux binary
+        run: |
+          curl -fL --retry 3 -o build/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux
+          chmod +x build/bin/yt-dlp
+
       - name: Package Linux tar.gz, deb, and rpm
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}

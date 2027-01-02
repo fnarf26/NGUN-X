@@ -922,6 +922,15 @@ func (s *MediaExtractorService) extractViaYtDlpWithProvision(ctx context.Context
 	return s.extractViaYtDlpWithOptions(ctx, rawURL, "", provision)
 }
 
+func hasYTJSRuntime() bool {
+	for _, rt := range []string{"deno", "node", "bun", "qjs"} {
+		if _, err := exec.LookPath(rt); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, rawURL, cookies string, provision bool) (*models.MediaInfo, error) {
 	bin := ""
 	if provision {
@@ -941,7 +950,7 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 		}
 	}
 
-	runOnce := func(timeout time.Duration, extraArgs ...string) ([]byte, error) {
+	runOnceWithBin := func(binPath string, useCookies bool, timeout time.Duration, extraArgs ...string) ([]byte, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -949,14 +958,23 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 		defer cancel()
 
 		args := append([]string{}, extraArgs...)
-		args = append(args, "--socket-timeout", "20", "--extractor-retries", "2", "--dump-single-json", "--no-playlist", "--no-warnings")
-		if cookieFile != "" {
+		// Explicitly allow adaptive video+audio or single-stream matches so fresh Linux systems
+		// without ffmpeg don't fail with "Requested format is not available" during JSON inspection.
+		args = append(args,
+			"-f", "bv*+ba/b/bv*/ba",
+			"--socket-timeout", "20",
+			"--extractor-retries", "2",
+			"--dump-single-json",
+			"--no-playlist",
+			"--no-warnings",
+		)
+		if useCookies && cookieFile != "" {
 			args = append(args, "--cookies", cookieFile)
 		}
 		args = append(args, rawURL)
 
 		var stdout, stderr bytes.Buffer
-		cmd := exec.CommandContext(cmdCtx, bin, args...)
+		cmd := exec.CommandContext(cmdCtx, binPath, args...)
 		cmd.WaitDelay = 2 * time.Second
 		hideConsoleWindow(cmd)
 		cmd.Stdout = &stdout
@@ -995,64 +1013,102 @@ func (s *MediaExtractorService) extractViaYtDlpWithOptions(ctx context.Context, 
 		}
 		return append([]string{flag}, extra...)
 	}
+	hasJS := hasYTJSRuntime()
 
-	// Attempt 1: Use detected working IP family (avoids 20-60s stalls when IPv4 or IPv6 is blackholed).
-	// For YouTube, tv_samsung returns full MP4+M4A Range-capable streams ~40% faster when accepted.
-	var out []byte
-	var err error
-	if isYTURL {
-		out, err = runOnce(35*time.Second, withIP(ipFlag, "--extractor-args", "youtube:player_client=tv_samsung")...)
-	} else {
-		out, err = runOnce(40*time.Second, withIP(ipFlag)...)
-	}
-	if err != nil && ctx.Err() == nil {
-		lowerErr := strings.ToLower(err.Error())
-		if strings.Contains(lowerErr, "not a bot") || strings.Contains(lowerErr, "sign in") {
-			// Current IP exit was bot-checked (common on shared VPN/WARP IPv4); try IPv6 cleanly.
-			altFlag := "-6"
-			if ipFlag == "-6" {
-				altFlag = "-4"
-			}
-			if isYTURL {
-				if outAlt, errAlt := runOnce(30*time.Second, altFlag, "--extractor-args", "youtube:player_client=tv_samsung"); errAlt == nil {
-					out, err = outAlt, nil
-				} else if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-			}
-			if err != nil {
-				if outAlt, errAlt := runOnce(35*time.Second, altFlag); errAlt == nil {
-					out, err = outAlt, nil
-				} else if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-			}
+	runExtractionStrategy := func(binPath string) ([]byte, error) {
+		runOnce := func(timeout time.Duration, extraArgs ...string) ([]byte, error) {
+			return runOnceWithBin(binPath, true, timeout, extraArgs...)
+		}
+
+		// Attempt 1: Use detected working IP family (avoids 20-60s stalls when IPv4 or IPv6 is blackholed).
+		// On machines with a JS runtime (Node/Deno), tv_samsung returns full Range-capable streams faster.
+		// On fresh Linux systems without Deno/Node, tv_samsung fails with "Requested format is not available",
+		// so start directly with yt-dlp's default clients (VISIONOS / android_sdkless).
+		var out []byte
+		var err error
+		if isYTURL && hasJS {
+			out, err = runOnce(35*time.Second, withIP(ipFlag, "--extractor-args", "youtube:player_client=tv_samsung")...)
 		} else {
-			// For YouTube, fall back to yt-dlp default clients on the same working IP family
-			// (handles videos where tv_samsung returns "The page needs to be reloaded").
-			if isYTURL {
-				if outDef, errDef := runOnce(35*time.Second, withIP(ipFlag)...); errDef == nil {
-					out, err = outDef, nil
-				} else if ctx.Err() != nil {
-					return nil, ctx.Err()
-				} else {
-					err = errDef
+			out, err = runOnce(40*time.Second, withIP(ipFlag)...)
+		}
+		if err != nil && ctx.Err() == nil {
+			lowerErr := strings.ToLower(err.Error())
+			if strings.Contains(lowerErr, "not a bot") || strings.Contains(lowerErr, "sign in") {
+				altFlag := "-6"
+				if ipFlag == "-6" {
+					altFlag = "-4"
+				}
+				if isYTURL && hasJS {
+					if outAlt, errAlt := runOnce(30*time.Second, altFlag, "--extractor-args", "youtube:player_client=tv_samsung"); errAlt == nil {
+						out, err = outAlt, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
+				if err != nil {
+					if outAlt, errAlt := runOnce(35*time.Second, altFlag); errAlt == nil {
+						out, err = outAlt, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
+			} else {
+				// If Attempt 1 used tv_samsung, fall back to yt-dlp default clients on the same IP family.
+				if isYTURL && hasJS {
+					if outDef, errDef := runOnce(35*time.Second, withIP(ipFlag)...); errDef == nil {
+						out, err = outDef, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					} else {
+						err = errDef
+					}
+				}
+				// If default clients failed (e.g. cookies disabled unauthenticated mobile clients or format mismatch),
+				// retry WITHOUT browser cookies and/or with android_sdkless (works without JS runtime on Linux).
+				if err != nil && isYTURL && cookieFile != "" {
+					if outNoCk, errNoCk := runOnceWithBin(binPath, false, 35*time.Second, withIP(ipFlag)...); errNoCk == nil {
+						out, err = outNoCk, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
+				if err != nil && isYTURL {
+					if outMob, errMob := runOnceWithBin(binPath, false, 30*time.Second, withIP(ipFlag, "--extractor-args", "youtube:player_client=android_sdkless")...); errMob == nil {
+						out, err = outMob, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
+				if err != nil {
+					altFlag := "-4"
+					if ipFlag == "-4" {
+						altFlag = "-6"
+					}
+					if outAlt, errAlt := runOnce(30*time.Second, altFlag); errAlt == nil {
+						out, err = outAlt, nil
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					} else if strings.Contains(strings.ToLower(errAlt.Error()), "not a bot") && altFlag == "-4" {
+						if out6, err6 := runOnce(30*time.Second, "-6"); err6 == nil {
+							out, err = out6, nil
+						}
+					}
 				}
 			}
-			if err != nil {
-				// Last fallback: try the alternate IP family in case routing changed mid-request.
-				altFlag := "-4"
-				if ipFlag == "-4" {
-					altFlag = "-6"
-				}
-				if outAlt, errAlt := runOnce(30*time.Second, altFlag); errAlt == nil {
-					out, err = outAlt, nil
-				} else if ctx.Err() != nil {
-					return nil, ctx.Err()
-				} else if strings.Contains(strings.ToLower(errAlt.Error()), "not a bot") && altFlag == "-4" {
-					if out6, err6 := runOnce(30*time.Second, "-6"); err6 == nil {
-						out, err = out6, nil
-					}
+		}
+		return out, err
+	}
+
+	out, err := runExtractionStrategy(bin)
+	// Self-heal on Linux Mint / Ubuntu / Fedora: if a distro-installed /usr/bin/yt-dlp failed
+	// with "Requested format is not available", automatically download the latest official
+	// yt-dlp into NGUN-X's managed bin dir and retry once.
+	if err != nil && isYTURL && provision && s.mediaTools != nil && !s.mediaTools.isManagedPath(bin) {
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "requested format is not available") || strings.Contains(low, "unable to extract") {
+			if freshBin, upErr := s.mediaTools.UpdateYtDlp(ctx); upErr == nil && freshBin != "" && freshBin != bin {
+				if out2, err2 := runExtractionStrategy(freshBin); err2 == nil {
+					out, err = out2, nil
 				}
 			}
 		}

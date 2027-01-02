@@ -26,7 +26,7 @@ func DefaultDownloaderConfig() DownloaderConfig {
 		MaxRetries:             3,
 		RetryDelaySeconds:      2,
 		ConnectTimeoutSeconds:  30,
-		UserAgent:              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NGUN-X/1.0 (High-Speed Download Manager)",
+		UserAgent:              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 		GlobalSpeedLimitBPS:    0,
 		TempExtension:          ".ngunx",
 	}

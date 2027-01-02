@@ -34,6 +34,7 @@ type MediaToolService struct {
 
 	mu          sync.Mutex
 	downloading bool
+	doneCh      chan struct{}
 	lastError   string
 }
 
@@ -91,7 +92,12 @@ func (s *MediaToolService) findTool(fileName, cmdName string) string {
 		candidates = append(candidates, filepath.Join(s.BinDir(), fileName))
 	}
 
-	// 2. Portable / bundled beside ngun-x.exe
+	// 2. Linux package bundled directory BEFORE /usr/bin (so bundled yt-dlp beats outdated distro /usr/bin/yt-dlp)
+	if runtime.GOOS == "linux" {
+		candidates = append(candidates, filepath.Join("/usr/share/ngun-x/bin", fileName))
+	}
+
+	// 3. Portable / bundled beside ngun-x executable
 	if exePath, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exePath)
 		candidates = append(candidates,
@@ -139,9 +145,55 @@ func (s *MediaToolService) Status() MediaToolStatus {
 	}
 }
 
-// EnsureYtDlpAsync warms up yt-dlp in the background on app startup if missing.
+// isManagedPath reports whether p resides inside NGUN-X's managed <DataDir>/bin folder.
+func (s *MediaToolService) isManagedPath(p string) bool {
+	if s.dataDir == "" || p == "" {
+		return false
+	}
+	cleanBin := filepath.Clean(s.BinDir())
+	cleanP := filepath.Clean(p)
+	return strings.HasPrefix(strings.ToLower(cleanP), strings.ToLower(cleanBin+string(os.PathSeparator)))
+}
+
+// isYtDlpVersionStale returns true when a YYYY.MM.DD yt-dlp version string is older than 90 days
+// (common for distro-packaged /usr/bin/yt-dlp on Linux Mint / Ubuntu / Fedora).
+func isYtDlpVersionStale(ver string, now time.Time) bool {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return false
+	}
+	// Strip suffixes like "2024.04.09.232945" or "2024.04.09-1"
+	parts := strings.Split(ver, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	day := parts[2]
+	if dash := strings.IndexAny(day, "-_ "); dash >= 0 {
+		day = day[:dash]
+	}
+	parsed, err := time.Parse("2006.01.02", fmt.Sprintf("%s.%s.%s", parts[0], parts[1], day))
+	if err != nil {
+		return false
+	}
+	return now.Sub(parsed) > 90*24*time.Hour
+}
+
+// EnsureYtDlpAsync warms up yt-dlp in the background on app startup if missing, or upgrades
+// outdated distro-packaged /usr/bin/yt-dlp into NGUN-X's managed bin dir on Linux.
 func (s *MediaToolService) EnsureYtDlpAsync() {
-	if s.FindYtDlp() != "" {
+	existing := s.FindYtDlp()
+	if existing != "" {
+		if s.isManagedPath(existing) || strings.HasPrefix(filepath.Clean(existing), "/usr/share/ngun-x/bin") {
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			ver := s.localYtDlpVersion(ctx, existing)
+			if isYtDlpVersionStale(ver, time.Now()) {
+				_, _ = s.downloadOrUpdateYtDlp(ctx, true)
+			}
+		}()
 		return
 	}
 	go func() {
@@ -152,7 +204,8 @@ func (s *MediaToolService) EnsureYtDlpAsync() {
 }
 
 // EnsureYtDlp returns a usable yt-dlp binary path, downloading the official release
-// into <DataDir>/bin if not already present on this machine.
+// into <DataDir>/bin if not already present on this machine. If a background download
+// is already running, it waits for completion instead of failing immediately.
 func (s *MediaToolService) EnsureYtDlp(ctx context.Context) (string, error) {
 	if existing := s.FindYtDlp(); existing != "" {
 		return existing, nil
@@ -176,7 +229,24 @@ func (s *MediaToolService) downloadOrUpdateYtDlp(ctx context.Context, forceCheck
 	// so Status() and Options UI remain instant and never deadlock.
 	s.mu.Lock()
 	if s.downloading {
+		waitCh := s.doneCh
 		s.mu.Unlock()
+		if !forceCheck && waitCh != nil {
+			select {
+			case <-waitCh:
+				if existing := s.FindYtDlp(); existing != "" {
+					return existing, nil
+				}
+				s.mu.Lock()
+				lastErr := s.lastError
+				s.mu.Unlock()
+				if lastErr != "" {
+					return "", fmt.Errorf("%s", lastErr)
+				}
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
 		return s.FindYtDlp(), fmt.Errorf("yt-dlp update is already in progress")
 	}
 	if !forceCheck {
@@ -186,6 +256,8 @@ func (s *MediaToolService) downloadOrUpdateYtDlp(ctx context.Context, forceCheck
 		}
 	}
 	s.downloading = true
+	doneCh := make(chan struct{})
+	s.doneCh = doneCh
 	s.lastError = ""
 	s.mu.Unlock()
 	s.emitStatus()
@@ -193,6 +265,10 @@ func (s *MediaToolService) downloadOrUpdateYtDlp(ctx context.Context, forceCheck
 	finish := func(dlErr error) {
 		s.mu.Lock()
 		s.downloading = false
+		if s.doneCh == doneCh {
+			close(doneCh)
+			s.doneCh = nil
+		}
 		if dlErr != nil {
 			s.lastError = dlErr.Error()
 		} else {
@@ -202,9 +278,9 @@ func (s *MediaToolService) downloadOrUpdateYtDlp(ctx context.Context, forceCheck
 		s.emitStatus()
 	}
 
-	// Fast version check when updating an existing yt-dlp: if already on latest tag, return in ~1s.
+	// Fast version check when updating an existing managed yt-dlp: if already on latest tag, return in ~1s.
 	if forceCheck {
-		if existing := s.FindYtDlp(); existing != "" {
+		if existing := s.FindYtDlp(); existing != "" && s.isManagedPath(existing) {
 			if localVer := s.localYtDlpVersion(ctx, existing); localVer != "" {
 				if latestTag, tagErr := s.fetchLatestYtDlpTag(ctx); tagErr == nil && latestTag != "" && strings.EqualFold(localVer, latestTag) {
 					finish(nil)
